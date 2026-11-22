@@ -1,0 +1,119 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using UnityEngine.LowLevel;
+
+namespace CuProf.Core
+{
+    /// <summary>
+    /// Inserts begin/end markers around selected Unity PlayerLoop systems (works in release players, unlike
+    /// sampler-based recorders) and a frame-end node at the very end of PostLateUpdate that commits each frame.
+    /// </summary>
+    public static class EngineStages
+    {
+        private sealed class CuProfMarker { }
+
+        private sealed class Stage
+        {
+            public string Section, Parent, First, Last;
+            public int Id = -1;
+            public long Start;
+            public PlayerLoopSystem.UpdateFunction BeginFn, EndFn;
+        }
+
+        // Stage name, parent system, first subsystem, last subsystem (spans inclusive).
+        private static readonly Stage[] Stages =
+        {
+            new Stage { Section = "Engine/WaitForPresent", Parent = "TimeUpdate", First = "WaitForLastPresentationAndUpdateTime" },
+            new Stage { Section = "Engine/FixedUpdate.Scripts", Parent = "FixedUpdate", First = "ScriptRunBehaviourFixedUpdate" },
+            new Stage { Section = "Engine/Physics2D", Parent = "FixedUpdate", First = "Physics2DFixedUpdate" },
+            new Stage { Section = "Engine/Physics3D", Parent = "FixedUpdate", First = "PhysicsFixedUpdate" },
+            new Stage { Section = "Engine/Update.Scripts", Parent = "Update", First = "ScriptRunBehaviourUpdate" },
+            new Stage { Section = "Engine/Update.Coroutines", Parent = "Update", First = "ScriptRunDelayedDynamicFrameRate" },
+            new Stage { Section = "Engine/Animation", Parent = "PreLateUpdate", First = "DirectorUpdateAnimationBegin", Last = "DirectorUpdateAnimationEnd" },
+            new Stage { Section = "Engine/LateUpdate.Scripts", Parent = "PreLateUpdate", First = "ScriptRunBehaviourLateUpdate" },
+            new Stage { Section = "Engine/UpdateAllRenderers", Parent = "PostLateUpdate", First = "UpdateAllRenderers" },
+            new Stage { Section = "Engine/UI.Canvases", Parent = "PostLateUpdate", First = "PlayerUpdateCanvases" },
+            new Stage { Section = "Engine/UI.Geometry", Parent = "PostLateUpdate", First = "PlayerEmitCanvasGeometry" },
+            new Stage { Section = "Engine/Rendering", Parent = "PostLateUpdate", First = "FinishFrameRendering" },
+            new Stage { Section = "Engine/Audio", Parent = "PostLateUpdate", First = "UpdateAudio" },
+            new Stage { Section = "Engine/Present", Parent = "PostLateUpdate", First = "PresentAfterDraw" },
+        };
+
+        private static readonly List<PlayerLoopSystem.UpdateFunction> _keepAlive = new List<PlayerLoopSystem.UpdateFunction>();
+        private static int _physics2DId = -1;
+        public static bool FrameEndInstalled { get; private set; }
+        public static readonly List<string> Installed = new List<string>();
+        public static readonly List<string> Missing = new List<string>();
+
+        public static int FixedStepsThisFrame() => _physics2DId >= 0 ? Sections.Calls[_physics2DId] : 0;
+
+        public static IEnumerable<string> StageSectionNames()
+        {
+            foreach (var s in Stages) yield return s.Section;
+        }
+
+        /// <summary>Installs the frame-end node (always) and stage markers (if enabled).</summary>
+        public static void Install(bool stages, Action frameEnd)
+        {
+            var loop = PlayerLoop.GetCurrentPlayerLoop();
+            var subs = loop.subSystemList;
+            if (subs == null) return;
+
+            if (stages)
+            {
+                foreach (var st in Stages)
+                {
+                    var stage = st;
+                    int pi = IndexOf(subs, stage.Parent);
+                    if (pi < 0) { Missing.Add(stage.Section); continue; }
+                    var parent = subs[pi];
+                    var children = parent.subSystemList;
+                    int first = IndexOf(children, stage.First);
+                    int last = stage.Last == null ? first : IndexOf(children, stage.Last);
+                    if (first < 0 || last < first) { Missing.Add(stage.Section); continue; }
+
+                    stage.Id = Sections.GetOrAdd(stage.Section);
+                    stage.BeginFn = () => stage.Start = Sections.Begin(stage.Id);
+                    stage.EndFn = () => Sections.End(stage.Id, stage.Start);
+                    _keepAlive.Add(stage.BeginFn);
+                    _keepAlive.Add(stage.EndFn);
+
+                    var list = new List<PlayerLoopSystem>(children);
+                    list.Insert(last + 1, Node(stage.EndFn));
+                    list.Insert(first, Node(stage.BeginFn));
+                    parent.subSystemList = list.ToArray();
+                    subs[pi] = parent;
+                    Installed.Add(stage.Section);
+                    if (stage.Section == "Engine/Physics2D") _physics2DId = stage.Id;
+                }
+            }
+
+            int post = IndexOf(subs, "PostLateUpdate");
+            if (post >= 0 && frameEnd != null)
+            {
+                PlayerLoopSystem.UpdateFunction fn = () => frameEnd();
+                _keepAlive.Add(fn);
+                var parent = subs[post];
+                var list = new List<PlayerLoopSystem>(parent.subSystemList ?? Array.Empty<PlayerLoopSystem>()) { Node(fn) };
+                parent.subSystemList = list.ToArray();
+                subs[post] = parent;
+                FrameEndInstalled = true;
+            }
+
+            loop.subSystemList = subs;
+            PlayerLoop.SetPlayerLoop(loop);
+        }
+
+        private static PlayerLoopSystem Node(PlayerLoopSystem.UpdateFunction fn) =>
+            new PlayerLoopSystem { type = typeof(CuProfMarker), updateDelegate = fn };
+
+        private static int IndexOf(PlayerLoopSystem[] list, string typeName)
+        {
+            if (list == null) return -1;
+            for (int i = 0; i < list.Length; i++)
+                if (list[i].type != null && list[i].type.Name == typeName) return i;
+            return -1;
+        }
+    }
+}

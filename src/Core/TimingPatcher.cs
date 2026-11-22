@@ -1,0 +1,190 @@
+using System;
+using System.Collections.Generic;
+using System.Reflection;
+using HarmonyLib;
+
+namespace CuProf.Core
+{
+    // 16 marker types; Slot<A,B,C> gives 4096 distinct closed generic classes, each with its own static Id.
+    // This lets every section have its own prefix/postfix with no per-call lookup and no __originalMethod.
+    public sealed class D0 { } public sealed class D1 { } public sealed class D2 { } public sealed class D3 { }
+    public sealed class D4 { } public sealed class D5 { } public sealed class D6 { } public sealed class D7 { }
+    public sealed class D8 { } public sealed class D9 { } public sealed class DA { } public sealed class DB { }
+    public sealed class DC { } public sealed class DD { } public sealed class DE { } public sealed class DF { }
+
+    public static class Slot<A, B, C>
+    {
+        public static int Id;
+        public static void Prefix(out long __state) { __state = Sections.Begin(Id); }
+        // Finalizer (not postfix): also runs when the original throws, so calls/time stay correct.
+        public static void Finalizer(long __state) { Sections.End(Id, __state); }
+    }
+
+    /// <summary>Fallback used if slot patching is unavailable: one lookup per call via __originalMethod.</summary>
+    public static class ByMethod
+    {
+        internal static readonly Dictionary<MethodBase, int> Map = new Dictionary<MethodBase, int>();
+        public static void Prefix(MethodBase __originalMethod, out long __state)
+        {
+            __state = Map.TryGetValue(__originalMethod, out int id) ? Sections.Begin(id) : 0;
+        }
+        public static void Finalizer(MethodBase __originalMethod, long __state)
+        {
+            if (Map.TryGetValue(__originalMethod, out int id)) Sections.End(id, __state);
+        }
+    }
+
+    public static class TimingPatcher
+    {
+        private static readonly Type[] Digits =
+        {
+            typeof(D0), typeof(D1), typeof(D2), typeof(D3), typeof(D4), typeof(D5), typeof(D6), typeof(D7),
+            typeof(D8), typeof(D9), typeof(DA), typeof(DB), typeof(DC), typeof(DD), typeof(DE), typeof(DF),
+        };
+
+        private static readonly Dictionary<int, (HarmonyMethod pre, HarmonyMethod post)> _slotCache = new Dictionary<int, (HarmonyMethod, HarmonyMethod)>();
+        private static readonly HashSet<(MethodBase, int)> _patched = new HashSet<(MethodBase, int)>();
+        public static readonly List<string> PatchedDescriptions = new List<string>();
+        public static readonly List<string> Failures = new List<string>();
+        private static bool _slotsBroken;
+
+        public static Harmony Harmony;
+
+        public static int PatchedCount => _patched.Count;
+
+        /// <summary>Times <paramref name="target"/> into section <paramref name="section"/>. Returns the section id or -1.</summary>
+        public static int Time(MethodBase target, string section)
+        {
+            if (target == null) return -1;
+            string label = target.DeclaringType?.FullName + "." + target.Name;
+            if (target.IsAbstract || target.GetMethodBody() == null)
+            {
+                Failures.Add(label + " (no body)");
+                return -1;
+            }
+            int id = Sections.GetOrAdd(section);
+            if (!_patched.Add((target, id))) return id;
+            try
+            {
+                if (!_slotsBroken && id < 4096)
+                {
+                    try
+                    {
+                        var (pre, post) = SlotFor(id);
+                        Harmony.Patch(target, prefix: pre, finalizer: post);
+                    }
+                    catch (Exception e)
+                    {
+                        // Unpatched by Harmony on failure; fall back to the lookup-based timer from now on.
+                        _slotsBroken = true;
+                        Plugin.Log.LogWarning($"Slot patching failed ({e.GetType().Name}: {e.Message}); using lookup-based timers.");
+                        PatchByMethod(target, id);
+                    }
+                }
+                else
+                {
+                    PatchByMethod(target, id);
+                }
+                PatchedDescriptions.Add(section + "  <=  " + label);
+                return id;
+            }
+            catch (Exception e)
+            {
+                _patched.Remove((target, id));
+                Failures.Add(label + ": " + e.Message);
+                Plugin.Log.LogWarning("Could not patch " + label + ": " + e.Message);
+                return -1;
+            }
+        }
+
+        private static void PatchByMethod(MethodBase target, int id)
+        {
+            if (ByMethod.Map.ContainsKey(target))
+            {
+                // A method can only map to one section in lookup mode.
+                Failures.Add(target.Name + " already timed (lookup mode)");
+                return;
+            }
+            ByMethod.Map[target] = id;
+            Harmony.Patch(target,
+                prefix: new HarmonyMethod(typeof(ByMethod), nameof(ByMethod.Prefix)),
+                finalizer: new HarmonyMethod(typeof(ByMethod), nameof(ByMethod.Finalizer)));
+        }
+
+        private static (HarmonyMethod, HarmonyMethod) SlotFor(int id)
+        {
+            if (_slotCache.TryGetValue(id, out var cached)) return cached;
+            var t = typeof(Slot<,,>).MakeGenericType(Digits[id & 15], Digits[(id >> 4) & 15], Digits[(id >> 8) & 15]);
+            t.GetField("Id").SetValue(null, id);
+            var pair = (new HarmonyMethod(t.GetMethod("Prefix")) { priority = Priority.First },
+                        new HarmonyMethod(t.GetMethod("Finalizer")) { priority = Priority.Last });
+            _slotCache[id] = pair;
+            return pair;
+        }
+
+        private const BindingFlags All = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+
+        /// <summary>Quiet lookup (AccessTools logs a warning for every miss). Walks base types; also finds explicit interface implementations.</summary>
+        public static MethodInfo FindMethod(Type type, string name, Type[] args = null, bool declaredOnly = false)
+        {
+            for (var t = type; t != null; t = declaredOnly ? null : t.BaseType)
+            {
+                try
+                {
+                    var m = args == null
+                        ? FirstByName(t, name)
+                        : t.GetMethod(name, All | BindingFlags.DeclaredOnly, null, args, null);
+                    if (m != null) return m;
+                }
+                catch (AmbiguousMatchException) { }
+            }
+            return null;
+        }
+
+        private static MethodInfo FirstByName(Type t, string name)
+        {
+            MethodInfo best = null;
+            foreach (var m in t.GetMethods(All | BindingFlags.DeclaredOnly))
+            {
+                if (m.Name != name && !m.Name.EndsWith("." + name, StringComparison.Ordinal)) continue;
+                if (best == null || m.GetParameters().Length < best.GetParameters().Length) best = m;
+            }
+            return best;
+        }
+
+        /// <summary>Type lookup without HarmonyX warnings.</summary>
+        public static Type FindType(string name)
+        {
+            var t = Type.GetType(name, false);
+            if (t != null) return t;
+            foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                try
+                {
+                    t = asm.GetType(name, false);
+                    if (t != null) return t;
+                }
+                catch { }
+            }
+            return null;
+        }
+
+        /// <summary>Time Type:Method by names. Returns the section id or -1 (with a warning).</summary>
+        public static int TimeByName(string typeName, string methodName, string section)
+        {
+            var type = FindType(typeName);
+            if (type == null)
+            {
+                Failures.Add(typeName + " (type not found)");
+                return -1;
+            }
+            var m = FindMethod(type, methodName);
+            if (m == null)
+            {
+                Failures.Add(typeName + "." + methodName + " (method not found)");
+                return -1;
+            }
+            return Time(m, section);
+        }
+    }
+}
