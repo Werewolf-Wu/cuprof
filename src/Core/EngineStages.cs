@@ -45,6 +45,7 @@ namespace CuProf.Core
         public static bool FrameEndInstalled { get; private set; }
         public static readonly List<string> Installed = new List<string>();
         public static readonly List<string> Missing = new List<string>();
+        public static int DetailCount { get; private set; }
 
         public static int FixedStepsThisFrame() => _physics2DId >= 0 ? Sections.Calls[_physics2DId] : 0;
 
@@ -53,8 +54,8 @@ namespace CuProf.Core
             foreach (var s in Stages) yield return s.Section;
         }
 
-        /// <summary>Installs the frame-end node (always) and stage markers (if enabled).</summary>
-        public static void Install(bool stages, Action frameEnd)
+        /// <summary>Installs the frame-end node (always), stage markers and optionally per-subsystem markers.</summary>
+        public static void Install(bool stages, bool detail, Action frameEnd)
         {
             var loop = PlayerLoop.GetCurrentPlayerLoop();
             var subs = loop.subSystemList;
@@ -89,6 +90,8 @@ namespace CuProf.Core
                 }
             }
 
+            if (detail) InstallDetail(subs);
+
             int post = IndexOf(subs, "PostLateUpdate");
             if (post >= 0 && frameEnd != null)
             {
@@ -103,6 +106,35 @@ namespace CuProf.Core
 
             loop.subSystemList = subs;
             PlayerLoop.SetPlayerLoop(loop);
+        }
+
+        /// <summary>Wraps every subsystem of every top-level PlayerLoop phase as Loop/&lt;Phase&gt;.&lt;System&gt;.
+        /// Includes native work and GC that Unity performs inside that system (invisible to Harmony).</summary>
+        private static void InstallDetail(PlayerLoopSystem[] subs)
+        {
+            for (int pi = 0; pi < subs.Length; pi++)
+            {
+                var parent = subs[pi];
+                var children = parent.subSystemList;
+                if (children == null || parent.type == null) continue;
+                var list = new List<PlayerLoopSystem>(children.Length * 3);
+                foreach (var child in children)
+                {
+                    if (child.type == null || child.type == typeof(CuProfMarker)) { list.Add(child); continue; }
+                    var st = new Stage { Section = "Loop/" + parent.type.Name + "." + child.type.Name };
+                    st.Id = Sections.GetOrAdd(st.Section);
+                    st.BeginFn = () => st.Start = Sections.Begin(st.Id);
+                    st.EndFn = () => Sections.End(st.Id, st.Start);
+                    _keepAlive.Add(st.BeginFn);
+                    _keepAlive.Add(st.EndFn);
+                    list.Add(Node(st.BeginFn));
+                    list.Add(child);
+                    list.Add(Node(st.EndFn));
+                    DetailCount++;
+                }
+                parent.subSystemList = list.ToArray();
+                subs[pi] = parent;
+            }
         }
 
         private static PlayerLoopSystem Node(PlayerLoopSystem.UpdateFunction fn) =>

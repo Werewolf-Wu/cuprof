@@ -27,6 +27,7 @@ namespace CuProf
         public static ConfigEntry<bool> ModProfilerPerType;
         public static ConfigEntry<bool> LogProbe;
         public static ConfigEntry<bool> EngineStages;
+        public static ConfigEntry<bool> EngineStagesDetail;
         public static ConfigEntry<bool> RenderCounters;
         public static ConfigEntry<bool> Together;
 
@@ -72,11 +73,12 @@ namespace CuProf
             GameHotspots = cfg.Bind("Probes", "GameHotspots", true, "Time built-in game hot paths (Body, chunks, fluids, moodles, PlayerCamera handlers, WorldGeneration).");
             CensusTypes = cfg.Bind("Probes", "CensusTypes", DefaultCensus, "Comma separated MonoBehaviour type names. Their Update/FixedUpdate/OnWillRenderObject are timed and counted (Update calls per frame = active count).");
             CensusScanSeconds = cfg.Bind("Probes", "CensusScanSeconds", 5f, "Interval of the FindObjectsOfType census scan (total object counts). 0 disables the periodic scan.");
-            ExtraTargets = cfg.Bind("Probes", "ExtraTargets", DefaultExtra, "Extra methods to time: 'Namespace.Type:Method;Type:Method'. Unknown entries are skipped with a warning.");
+            ExtraTargets = cfg.Bind("Probes", "ExtraTargets", DefaultExtra, "Extra methods to time: 'Namespace.Type:Method;Type:Method'. All overloads are timed into one section; iterator/async methods also time their MoveNext (coroutine steps). Unknown entries are skipped with a warning.");
             ModProfiler = cfg.Bind("Probes", "ModProfiler", true, "Time Update/LateUpdate/FixedUpdate of every other BepInEx plugin's MonoBehaviours.");
             ModProfilerPerType = cfg.Bind("Probes", "ModProfilerPerType", false, "Report other mods per MonoBehaviour type instead of per plugin.");
             LogProbe = cfg.Bind("Probes", "LogProbe", true, "Count and time BepInEx log lines per source (console logging can cost ~0.5 ms per line).");
             EngineStages = cfg.Bind("Probes", "EngineStages", true, "Insert timing markers into Unity's PlayerLoop (scripts, physics, rendering, UI, audio, vsync wait).");
+            EngineStagesDetail = cfg.Bind("Probes", "EngineStagesDetail", false, "Also time every individual PlayerLoop subsystem as Loop/<Parent>.<System> (~260 markers, ~0.1 us each). For diagnosing native engine stalls.");
             RenderCounters = cfg.Bind("Probes", "RenderCounters", true, "Read Unity ProfilerRecorder counters (draw calls, batches, GC memory) when the player exposes them.");
             Together = cfg.Bind("Probes", "Together", true, "Casualties Together network metrics (only active when the mod is installed).");
 

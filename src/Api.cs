@@ -9,6 +9,9 @@ namespace CuProf
         /// <summary>Exports the last <paramref name="seconds"/> seconds; returns the session folder.</summary>
         public static string Dump(double seconds, string reason = "api") => Exporter.Dump(seconds, reason);
 
+        /// <summary>Times "Type:Method[;Type:Method]" from now on (all overloads, plus MoveNext for iterators); returns a report.</summary>
+        public static string Time(string targets) => UI.ConsoleCommands.Execute("time " + targets);
+
         public static string StartRecording() => Exporter.StartRecording();
         public static string StopRecording() => Exporter.StopRecording("api");
         public static bool IsRecording => Exporter.Recording;

@@ -85,6 +85,7 @@ namespace CuProf.Probes
 
         public static readonly List<Entry> Entries = new List<Entry>();
         private static float _nextScan;
+        private static int _scanIndex = -1; // >= 0 while a spread-out scan is in progress
 
         public static void Install(string typeList)
         {
@@ -111,26 +112,43 @@ namespace CuProf.Probes
             return m == null ? -1 : TimingPatcher.Time(m, section);
         }
 
-        /// <summary>Main thread, once per frame.</summary>
+        /// <summary>Main thread, once per frame. The periodic scan counts one type per frame so it never causes a hitch.</summary>
         public static void Tick(float now, float interval)
         {
+            if (Entries.Count == 0) return;
+            if (_scanIndex >= 0)
+            {
+                Count(Entries[_scanIndex]);
+                if (++_scanIndex >= Entries.Count) { _scanIndex = -1; EmitEvent(); }
+                return;
+            }
             if (interval <= 0 || now < _nextScan) return;
             _nextScan = now + interval;
-            Scan();
+            _scanIndex = 0;
         }
 
+        /// <summary>Immediate full scan (console command).</summary>
         public static void Scan()
         {
             if (Entries.Count == 0) return;
+            foreach (var e in Entries) Count(e);
+            _scanIndex = -1;
+            EmitEvent();
+        }
+
+        private static void Count(Entry e)
+        {
+            try { e.ScanCount = UnityEngine.Object.FindObjectsByType(e.Type, FindObjectsSortMode.None).Length; }
+            catch { e.ScanCount = -1; }
+        }
+
+        private static void EmitEvent()
+        {
             var sb = new System.Text.StringBuilder("{");
-            bool first = true;
-            foreach (var e in Entries)
+            for (int i = 0; i < Entries.Count; i++)
             {
-                try { e.ScanCount = UnityEngine.Object.FindObjectsOfType(e.Type).Length; }
-                catch { e.ScanCount = -1; }
-                if (!first) sb.Append(',');
-                first = false;
-                sb.Append('"').Append(e.Name).Append("\":").Append(e.ScanCount);
+                if (i > 0) sb.Append(',');
+                sb.Append('"').Append(Entries[i].Name).Append("\":").Append(Entries[i].ScanCount);
             }
             sb.Append('}');
             Exporter.Event("census", "\"counts\":" + sb);
@@ -149,26 +167,35 @@ namespace CuProf.Probes
         }
     }
 
-    /// <summary>User-configurable extra timing targets ("Type:Method;...").</summary>
+    /// <summary>User-configurable extra timing targets ("Type:Method;..."), at startup or at runtime (cuprof time).</summary>
     internal static class ExtraTargets
     {
+        public static readonly List<string> Results = new List<string>();
+
         public static void Install(string spec)
         {
             foreach (var entry in CuConfig.SplitList(spec, ';'))
             {
-                int colon = entry.LastIndexOf(':');
-                if (colon <= 0 || colon == entry.Length - 1)
-                {
-                    Plugin.Log.LogWarning("ExtraTargets: bad entry '" + entry + "' (expected Type:Method)");
-                    continue;
-                }
-                string typeName = entry.Substring(0, colon).Trim();
-                string method = entry.Substring(colon + 1).Trim();
-                string shortType = typeName.Substring(typeName.LastIndexOf('.') + 1);
-                if (typeName.StartsWith("Together.", StringComparison.Ordinal) && !BepInEx.Bootstrap.Chainloader.PluginInfos.ContainsKey(Plugin.TogetherGuid)) continue; // Together not installed
-                if (TimingPatcher.TimeByName(typeName, method, "Extra/" + shortType + "." + method) < 0)
-                    Plugin.Log.LogWarning("ExtraTargets: could not time " + entry);
+                if (entry.StartsWith("Together.", StringComparison.Ordinal) && !BepInEx.Bootstrap.Chainloader.PluginInfos.ContainsKey(Plugin.TogetherGuid)) continue; // Together not installed
+                string res = Add(entry, out bool ok);
+                if (!ok) Plugin.Log.LogWarning("ExtraTargets: " + res);
+                else Plugin.Log.LogDebug("ExtraTargets: " + res);
             }
+        }
+
+        /// <summary>Times all overloads of one "Type:Method" entry (plus iterator MoveNext). Main thread.</summary>
+        public static string Add(string entry, out bool ok)
+        {
+            ok = false;
+            entry = entry.Trim();
+            int colon = entry.LastIndexOf(':');
+            if (colon <= 0 || colon == entry.Length - 1) return "bad entry '" + entry + "' (expected Namespace.Type:Method)";
+            string typeName = entry.Substring(0, colon).Trim();
+            string method = entry.Substring(colon + 1).Trim();
+            string shortType = typeName.Substring(Math.Max(typeName.LastIndexOf('.'), typeName.LastIndexOf('+')) + 1);
+            string res = TimingPatcher.TimeAll(typeName, method, "Extra/" + shortType + "." + method, out ok);
+            Results.Add(res);
+            return res;
         }
     }
 }

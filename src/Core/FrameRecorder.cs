@@ -184,7 +184,7 @@ namespace CuProf.Core
                 if (c == 0 && t == 0) continue;
                 w.U16((ushort)i);
                 w.F32(ms);
-                w.U16(RecordWriter.Sat16(c));
+                w.U32((uint)c);
                 written++;
             }
             unsafe { fixed (byte* p = &w.Buf[countPos]) *(ushort*)p = (ushort)written; }

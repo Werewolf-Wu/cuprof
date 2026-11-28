@@ -20,7 +20,7 @@ namespace CuProf
     {
         public const string Guid = "cuprof";
         public const string Name = "CuProf";
-        public const string Version = "0.1.0";
+        public const string Version = "0.2.0";
         public const string TogetherGuid = "CasualtiesMP";
 
         internal static ManualLogSource Log;
@@ -51,7 +51,7 @@ namespace CuProf
                     Log.LogMessage("Casualties Together not installed; network probe disabled.");
             });
             Step("ExtraTargets", () => ExtraTargets.Install(CuConfig.ExtraTargets.Value));
-            Step("EngineStages", () => EngineStages.Install(CuConfig.EngineStages.Value, FrameRecorder.EndFrame));
+            Step("EngineStages", () => EngineStages.Install(CuConfig.EngineStages.Value, CuConfig.EngineStagesDetail.Value, FrameRecorder.EndFrame));
             Step("Console", () => ConsoleCommands.Install(Harmony));
 
             Exporter.RoleProvider = () => !NetHook.Present || NetHook.View.Role == 0 ? "sp" : NetView.RoleNames[NetHook.View.Role];

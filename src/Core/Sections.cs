@@ -71,7 +71,8 @@ namespace CuProf.Core
             Ticks = t; Calls = c; Depth = d; _names = n;
         }
 
-        /// <summary>Returns a start timestamp, or 0 when nested/disabled (End then only counts the call).</summary>
+        /// <summary>Returns a start timestamp, or 0 when nested/disabled. Only the outermost call is timed and counted,
+        /// so overloads/recursion timed into one section neither double-count time nor inflate calls.</summary>
         public static long Begin(int id)
         {
             if (Depth[id]++ != 0 || !Enabled) return 0;
@@ -82,9 +83,9 @@ namespace CuProf.Core
         {
             int d = Depth[id] - 1;
             Depth[id] = d < 0 ? 0 : d;
-            if (!Enabled) return;
+            if (start == 0) return; // nested or disabled
             Calls[id]++;
-            if (start != 0) Ticks[id] += Stopwatch.GetTimestamp() - start;
+            Ticks[id] += Stopwatch.GetTimestamp() - start;
         }
 
         /// <summary>Add a measurement directly (e.g. from a probe that does its own timing).</summary>

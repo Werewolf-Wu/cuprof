@@ -10,6 +10,7 @@ Standard library only. pandas is used if installed (load_dataframes / --parquet)
     uv run tools/cuprof.py <session_dir>                 # summary
     uv run tools/cuprof.py <session_dir> --csv           # write frames.csv, sections.csv, net.csv, net_msgs.csv
     uv run tools/cuprof.py <session_dir> --top 25        # most expensive sections
+    uv run tools/cuprof.py <session_dir> --worst 3       # per-section breakdown of the 3 slowest frames
     uv run --with pandas tools/cuprof.py <dir> --parquet # pandas/parquet export (needs pyarrow too)
 
 Python API:
@@ -40,7 +41,9 @@ FRAME_FIELDS = ["frame", "time", "frameMs", "cpuMainMs", "gpuMs", "timeScale",
                 "monoUsedBytes", "gcReservedBytes", "gcAllocFrameBytes",
                 "gc0", "gc1", "gc2", "fixedSteps", "flags", "_reserved",
                 "entities", "visibleChunks", "drawCalls", "batches", "setPass", "vertices"]
-SECTION_ENTRY = struct.Struct("<HfH")
+SECTION_ENTRY_V1 = struct.Struct("<HfH")   # format v1: u16 calls (saturates at 65535)
+SECTION_ENTRY = struct.Struct("<HfI")      # format v2: u32 calls
+SUPPORTED_VERSIONS = (1, 2)
 
 # u32 len, f64 time, u32 frame, f32 interval, u8 status role transport players, u16 serverTick,
 # u8 quality reserved, f32 localPing avgPeerPing maxPeerPing upBps downBps upPps downPps loss,
@@ -66,6 +69,7 @@ class Session:
     net_msgs: list = field(default_factory=list)   # (row, msg_id, direction, count, bytes, handler_ms)
     events: list = field(default_factory=list)
     truncated: bool = False
+    version: int = 0
 
     @property
     def section_names(self) -> list:
@@ -108,9 +112,9 @@ def _check_header(data: bytes, kind: int, name: str) -> int:
     if data[:4] != MAGIC:
         raise ValueError(f"{name}: bad magic {data[:4]!r}")
     version, k = struct.unpack_from("<HH", data, 4)
-    if version != 1 or k != kind:
+    if version not in SUPPORTED_VERSIONS or k != kind:
         raise ValueError(f"{name}: unsupported version {version} / kind {k}")
-    return 8
+    return version
 
 
 def load(path: str) -> Session:
@@ -120,7 +124,9 @@ def load(path: str) -> Session:
 
     data, trunc = _read_file(os.path.join(path, "frames.bin"))
     s.truncated |= trunc
-    pos = _check_header(data, 1, "frames.bin")
+    s.version = _check_header(data, 1, "frames.bin")
+    entry = SECTION_ENTRY_V1 if s.version == 1 else SECTION_ENTRY
+    pos = 8 if data else 0
     n = len(data)
     row = 0
     while pos + FRAME_HEADER.size <= n:
@@ -134,15 +140,15 @@ def load(path: str) -> Session:
         s.frames.append(rec)
         p = pos + FRAME_HEADER.size
         for _ in range(vals[-1]):
-            sid, ms, calls = SECTION_ENTRY.unpack_from(data, p)
+            sid, ms, calls = entry.unpack_from(data, p)
             s.sections.append((row, sid, ms, calls))
-            p += SECTION_ENTRY.size
+            p += entry.size
         pos += length
         row += 1
 
     data, trunc = _read_file(os.path.join(path, "net.bin"))
     s.truncated |= trunc
-    pos = _check_header(data, 2, "net.bin")
+    pos = 8 if _check_header(data, 2, "net.bin") else 0
     n = len(data)
     row = 0
     while pos + NET_HEADER.size <= n:
@@ -226,6 +232,37 @@ def message_totals(s: Session) -> list[tuple[str, str, int, int, float]]:
     return out
 
 
+def worst_frames(s: Session, n: int = 3) -> list[dict]:
+    """The n slowest frames with all their sections (sorted by ms) and the time not covered by Engine/* stages."""
+    by_row: dict[int, list] = {}
+    for r, sid, ms, c in s.sections:
+        by_row.setdefault(r, []).append((s.section_name(sid), ms, c))
+    rows = sorted(range(len(s.frames)), key=lambda r: s.frames[r]["frameMs"], reverse=True)[:n]
+    out = []
+    for r in rows:
+        f = s.frames[r]
+        secs = sorted(by_row.get(r, []), key=lambda x: x[1], reverse=True)
+        engine = sum(ms for name, ms, _ in secs if name.startswith("Engine/"))
+        out.append({"row": r, **f, "engineMs": engine,
+                    "untimedMs": f["frameMs"] - engine if engine > 0 else None,
+                    "sections": [{"section": a, "ms": b, "calls": c} for a, b, c in secs]})
+    return out
+
+
+def print_worst(s: Session, n: int, limit: int = 40) -> None:
+    t0 = s.frames[0]["time"] if s.frames else 0.0
+    for w in worst_frames(s, n):
+        print(f"\nframe {w['frame']} (row {w['row']}, t={w['time'] - t0:+.2f} s from session start): {w['frameMs']:.1f} ms   "
+              f"cpu {w['cpuMainMs']:.1f}  gpu {w['gpuMs']:.1f}  gc {w['gc0']}/{w['gc1']}/{w['gc2']}  "
+              f"mono {w['monoUsedBytes'] / 2**20:.0f} MiB  entities {w['entities']}  chunks {w['visibleChunks']}  fixedSteps {w['fixedSteps']}")
+        if w["untimedMs"] is not None:
+            print(f"    {w['untimedMs']:10.2f} ms  {'':>9}   untimed (frame - sum of Engine/* stages)")
+        for e in w["sections"][:limit]:
+            print(f"    {e['ms']:10.2f} ms  {e['calls']:9}x  {e['section']}")
+        if len(w["sections"]) > limit:
+            print(f"    ... {len(w['sections']) - limit} more")
+
+
 # ---------------------------------------------------------------- export
 
 def write_csv(s: Session, out_dir: str) -> list[str]:
@@ -281,6 +318,7 @@ def main(argv=None) -> int:
     ap.add_argument("--csv", nargs="?", const="", metavar="OUT", help="write CSV files (default: <session>/csv)")
     ap.add_argument("--parquet", nargs="?", const="", metavar="OUT", help="write parquet via pandas")
     ap.add_argument("--top", type=int, default=15, help="sections to list in the summary")
+    ap.add_argument("--worst", type=int, default=0, metavar="N", help="per-section breakdown of the N slowest frames")
     ap.add_argument("--json", action="store_true", help="print the summary as JSON")
     a = ap.parse_args(argv)
 
@@ -298,12 +336,14 @@ def main(argv=None) -> int:
         "topMessages": [dict(zip(["message", "dir", "count", "bytes", "handlerMs"], r)) for r in message_totals(s)[:a.top]],
         "events": len(s.events),
     }
+    if a.worst:
+        summary["worstFrames"] = worst_frames(s, a.worst)
 
     if a.json:
         print(json.dumps(summary, indent=2))
     else:
         fs = summary["frameStats"]
-        print(f"{summary['session']}  reason={summary['reason']}  game={summary['game']}  truncated={s.truncated}")
+        print(f"{summary['session']}  reason={summary['reason']}  game={summary['game']}  format=v{s.version}  truncated={s.truncated}")
         if fs:
             print(f"  {fs['frames']} frames / {fs['seconds']:.1f} s   avg {fs['avgFps']:.1f} fps   1% low {fs['onePctLowFps']:.1f}   "
                   f"p50 {fs['p50Ms']:.2f} ms  p99 {fs['p99Ms']:.2f} ms  max {fs['maxMs']:.1f} ms")
@@ -315,6 +355,8 @@ def main(argv=None) -> int:
             for r in summary["topMessages"]:
                 print(f"    {r['dir']:8} {r['count']:8}x {r['bytes'] / 1024:10.1f} KB  {r['handlerMs']:8.1f} ms  {r['message']}")
         print(f"  {len(s.events)} events, {len(s.net)} net samples")
+        if a.worst:
+            print_worst(s, a.worst)
 
     if a.csv is not None:
         out = a.csv or os.path.join(a.session, "csv")

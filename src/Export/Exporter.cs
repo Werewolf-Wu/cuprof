@@ -18,7 +18,7 @@ namespace CuProf
     /// </summary>
     public static class Exporter
     {
-        public const ushort FormatVersion = 1;
+        public const ushort FormatVersion = 2; // v2: u32 section call counts
         private const int ChunkSize = 256 * 1024;
 
         private static Thread _thread;
@@ -38,7 +38,7 @@ namespace CuProf
 
         // spike state
         private static bool _spikePending;
-        private static double _spikeTime, _cooldownUntil, _ignoreUntil;
+        private static double _spikeTime, _spikeStart, _cooldownUntil, _ignoreUntil;
         private static int _spikeCount;
         private static float _spikeMs;
 
@@ -156,8 +156,10 @@ namespace CuProf
             if (_spikePending && now >= _spikeTime + CuConfig.SpikePostSeconds.Value)
             {
                 _spikePending = false;
-                double seconds = CuConfig.SpikePreSeconds.Value + (now - _spikeTime);
-                Dump(seconds, "spike", $"\"spikeMs\":{frameMsJson(_spikeMs)},\"spikeTime\":{_spikeTime.ToString("R", CultureInfo.InvariantCulture)}");
+                // Anchor the pre-window at the spike frame's start: a 60 s frame must not swallow the history before it.
+                double seconds = CuConfig.SpikePreSeconds.Value + (now - _spikeStart);
+                Dump(seconds, "spike", $"\"spikeMs\":{frameMsJson(_spikeMs)},\"spikeTime\":{_spikeTime.ToString("R", CultureInfo.InvariantCulture)}" +
+                                       $",\"spikeStart\":{_spikeStart.ToString("R", CultureInfo.InvariantCulture)}");
             }
 
             if (!CuConfig.SpikeAutoDump.Value || _spikePending || frameMs < CuConfig.SpikeThresholdMs.Value) return;
@@ -165,6 +167,7 @@ namespace CuProf
             if (now < _cooldownUntil || now < _ignoreUntil || _spikeCount >= CuConfig.SpikeMaxPerRun.Value) return;
             _spikePending = true;
             _spikeTime = now;
+            _spikeStart = now - frameMs / 1000.0;
             _spikeMs = frameMs;
             _spikeCount++;
             _cooldownUntil = now + CuConfig.SpikeCooldownSeconds.Value;

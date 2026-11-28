@@ -21,7 +21,7 @@ namespace CuProf.UI
             for (int id = 0; id < count && id < ema.Length; id++)
             {
                 if (ema[id] < 0.005f) continue;
-                if (excludeEngine && Sections.Name(id).StartsWith("Engine/", StringComparison.Ordinal)) continue;
+                if (excludeEngine && (Sections.Name(id).StartsWith("Engine/", StringComparison.Ordinal) || Sections.Name(id).StartsWith("Loop/", StringComparison.Ordinal))) continue;
                 int pos = result.Count;
                 while (pos > 0 && ema[result[pos - 1]] < ema[id]) pos--;
                 if (pos >= n) continue;
@@ -36,7 +36,7 @@ namespace CuProf.UI
         private static bool _registered;
 
         private const string Help =
-            "cuprof help | hud | top [n] [filter] | engine | census | net | msgs [n] | logs | targets | dump [seconds] | rec start|stop | reset | open";
+            "cuprof help | hud | top [n] [filter] | engine | loop | census | net | msgs [n] | logs | targets [all] | time <Type:Method>[;...] | dump [seconds] | rec start|stop | reset | open";
 
         public static void Install(Harmony h)
         {
@@ -56,11 +56,11 @@ namespace CuProf.UI
             if (ConsoleScript.SearchExact("cuprof") != null) return;
             var autofill = new Dictionary<int, List<string>>
             {
-                { 0, new List<string> { "help", "hud", "top", "engine", "census", "net", "msgs", "logs", "targets", "dump", "rec", "reset", "open" } },
+                { 0, new List<string> { "help", "hud", "top", "engine", "loop", "census", "net", "msgs", "logs", "targets", "time", "dump", "rec", "reset", "open" } },
                 { 1, new List<string> { "start", "stop" } },
             };
             ConsoleScript.Commands.Add(new Command("cuprof", "CuProf profiler. " + Help, new Command.Action(Dispatch), autofill,
-                ("string sub", "help|hud|top|engine|census|net|msgs|logs|targets|dump|rec|reset|open")));
+                ("string sub", "help|hud|top|engine|loop|census|net|msgs|logs|targets|time|dump|rec|reset|open")));
             Plugin.Log.LogInfo("Console command 'cuprof' registered.");
         }
 
@@ -95,11 +95,16 @@ namespace CuProf.UI
                     case "hud": Hud.Visible = !Hud.Visible; Out("CuProf HUD " + (Hud.Visible ? "on" : "off")); break;
                     case "top": Top(IntArg(args, 2, 20), args.Length > 3 ? args[3] : (args.Length > 2 && !char.IsDigit(args[2][0]) ? args[2] : null)); break;
                     case "engine": Top(40, "Engine/"); break;
+                    case "loop":
+                        if (EngineStages.DetailCount == 0) Out("CuProf: per-subsystem markers are off (set Probes.EngineStagesDetail = true and restart).");
+                        else Top(IntArg(args, 2, 30), "Loop/");
+                        break;
+                    case "time": Time(args); break;
                     case "census": Census(); break;
                     case "net": Net(); break;
                     case "msgs": Msgs(IntArg(args, 2, 15)); break;
                     case "logs": Top(30, "Log/"); Out($"background-thread log lines: {LogProbe.BackgroundLines}, {LogProbe.BackgroundTicks * Sections.TicksToMs:0.0} ms total"); break;
-                    case "targets": Targets(); break;
+                    case "targets": Targets(args.Length > 2 && args[2].ToLowerInvariant() == "all"); break;
                     case "dump":
                         Out("CuProf dump → " + Exporter.Dump(IntArg(args, 2, (int)CuConfig.DumpSeconds.Value), "dump"));
                         break;
@@ -187,12 +192,28 @@ namespace CuProf.UI
             Out(sb.ToString().TrimEnd());
         }
 
-        private static void Targets()
+        /// <summary>cuprof time Type:Method[;Type:Method] - patch now (all overloads + iterator MoveNext).</summary>
+        private static void Time(string[] args)
+        {
+            if (args.Length < 3) { Out("usage: cuprof time Namespace.Type:Method[;Type:Method]  (e.g. UnityEngine.Graphics:Blit)"); return; }
+            string spec = string.Join("", args, 2, args.Length - 2);
+            var sb = new StringBuilder();
+            foreach (var entry in CuConfig.SplitList(spec, ';'))
+                sb.AppendLine("  " + ExtraTargets.Add(entry, out _));
+            sb.Append("  note: callers JIT-compiled before patching may have inlined tiny methods; put those in ExtraTargets and restart.");
+            Out("<b>CuProf time</b>\n" + sb);
+        }
+
+        private static void Targets(bool all)
         {
             var sb = new StringBuilder($"<b>CuProf</b> {TimingPatcher.PatchedCount} timed methods, {Sections.Count} sections, ModProfiler {ModProfiler.Methods} methods / {ModProfiler.Plugins} plugins\n");
             sb.AppendLine($"  engine stages: {string.Join(", ", EngineStages.Installed)}");
             if (EngineStages.Missing.Count > 0) sb.AppendLine($"  missing stages: {string.Join(", ", EngineStages.Missing)}");
             sb.AppendLine($"  counters: {FrameRecorder.CounterAvailability()}");
+            if (EngineStages.DetailCount > 0) sb.AppendLine($"  PlayerLoop subsystems timed: {EngineStages.DetailCount} (cuprof loop)");
+            foreach (var r in ExtraTargets.Results) sb.AppendLine("  extra: " + r);
+            foreach (var d in TimingPatcher.PatchedDescriptions)
+                if (all || d.StartsWith("Extra/", StringComparison.Ordinal)) sb.AppendLine("  timed: " + d);
             foreach (var f in TimingPatcher.Failures) sb.AppendLine("  not timed: " + f);
             Out(sb.ToString().TrimEnd());
         }

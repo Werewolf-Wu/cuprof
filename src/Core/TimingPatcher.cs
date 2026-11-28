@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using HarmonyLib;
 
 namespace CuProf.Core
@@ -57,9 +58,10 @@ namespace CuProf.Core
         {
             if (target == null) return -1;
             string label = target.DeclaringType?.FullName + "." + target.Name;
-            if (target.IsAbstract || target.GetMethodBody() == null)
+            string why = Unpatchable(target);
+            if (why != null)
             {
-                Failures.Add(label + " (no body)");
+                Failures.Add(label + " (" + why + ")");
                 return -1;
             }
             int id = Sections.GetOrAdd(section);
@@ -85,7 +87,7 @@ namespace CuProf.Core
                 {
                     PatchByMethod(target, id);
                 }
-                PatchedDescriptions.Add(section + "  <=  " + label);
+                PatchedDescriptions.Add(section + "  <=  " + target.DeclaringType?.FullName + "." + Signature(target));
                 return id;
             }
             catch (Exception e)
@@ -95,6 +97,79 @@ namespace CuProf.Core
                 Plugin.Log.LogWarning("Could not patch " + label + ": " + e.Message);
                 return -1;
             }
+        }
+
+        /// <summary>Why a method cannot be timed, or null.</summary>
+        public static string Unpatchable(MethodBase m)
+        {
+            if (m.IsAbstract) return "abstract";
+            if (m.ContainsGenericParameters) return "open generic";
+            if ((m.GetMethodImplementationFlags() & MethodImplAttributes.InternalCall) != 0 || m.GetMethodBody() == null)
+                return "extern/native - time its managed wrapper or a caller instead";
+            return null;
+        }
+
+        /// <summary>
+        /// Times every overload of Type.Method into one section (outermost call only, so chained overloads don't double count).
+        /// For iterator/async methods the state machine's MoveNext is timed too, which is where a coroutine's per-frame work runs.
+        /// Returns a one-line result description; <paramref name="ok"/> tells whether anything was timed.
+        /// </summary>
+        public static string TimeAll(string typeName, string methodName, string section, out bool ok)
+        {
+            ok = false;
+            var type = FindType(typeName);
+            if (type == null) { Failures.Add(typeName + " (type not found)"); return typeName + ": type not found"; }
+            var methods = FindMethods(type, methodName);
+            if (methods.Count == 0)
+            {
+                Failures.Add(typeName + "." + methodName + " (method not found)");
+                return typeName + "." + methodName + ": method not found";
+            }
+            int timed = 0, steps = 0;
+            var skipped = new List<string>();
+            foreach (var m in methods)
+            {
+                string why = Unpatchable(m);
+                if (why != null) { skipped.Add(Signature(m) + " " + why); continue; }
+                if (Time(m, section) >= 0) timed++;
+                var sm = StateMachineMoveNext(m);
+                if (sm != null && Time(sm, section) >= 0) steps++;
+            }
+            ok = timed + steps > 0;
+            string res = $"{section}: {timed}/{methods.Count} overload(s)" + (steps > 0 ? $" + {steps} MoveNext" : "");
+            if (skipped.Count > 0)
+            {
+                res += "; skipped " + string.Join(", ", skipped);
+                Failures.Add(typeName + "." + methodName + ": skipped " + string.Join(", ", skipped));
+            }
+            return res;
+        }
+
+        /// <summary>All methods called <paramref name="name"/> declared on the most derived type that has any.</summary>
+        public static List<MethodInfo> FindMethods(Type type, string name)
+        {
+            var list = new List<MethodInfo>();
+            for (var t = type; t != null && list.Count == 0; t = t.BaseType)
+                foreach (var m in t.GetMethods(All | BindingFlags.DeclaredOnly))
+                    if (m.Name == name || m.Name.EndsWith("." + name, StringComparison.Ordinal)) list.Add(m);
+            return list;
+        }
+
+        private static MethodInfo StateMachineMoveNext(MethodBase m)
+        {
+            Type sm = null;
+            foreach (var a in m.GetCustomAttributes(false))
+                if (a is StateMachineAttribute s) { sm = s.StateMachineType; break; } // Iterator/Async both derive from it
+            if (sm == null) return null;
+            return sm.GetMethod("MoveNext", All | BindingFlags.DeclaredOnly, null, Type.EmptyTypes, null);
+        }
+
+        private static string Signature(MethodBase m)
+        {
+            var ps = m.GetParameters();
+            var names = new string[ps.Length];
+            for (int i = 0; i < ps.Length; i++) names[i] = ps[i].ParameterType.Name;
+            return m.Name + "(" + string.Join(",", names) + ")";
         }
 
         private static void PatchByMethod(MethodBase target, int id)
