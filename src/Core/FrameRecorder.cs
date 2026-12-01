@@ -28,6 +28,10 @@ namespace CuProf.Core
     public static class FrameRecorder
     {
         public const int FrameHeaderBytes = 88; // see tools/cuprof.py FRAME_HEADER
+        internal const int FrameNumberOffset = 4;
+        internal const int FrameTimeOffset = 8;
+        internal const int FrameMsOffset = 16;
+        internal const int FrameFlagsOffset = 60;
 
         public static RecordRing Ring;
         private static readonly RecordWriter _w = new RecordWriter(16 * 1024);
