@@ -41,6 +41,7 @@ namespace CuProf
         private static double _spikeTime, _spikeStart, _cooldownUntil, _ignoreUntil;
         private static int _spikeCount;
         private static float _spikeMs;
+        private static uint _spikeFrame;
 
         public static string LastExportPath = "";
         public static double LastExportTime = -100;
@@ -86,10 +87,13 @@ namespace CuProf
         // ------------------------------------------------------------ events
 
         /// <summary>Adds an event line. <paramref name="jsonFields"/> are extra JSON members without braces.</summary>
-        public static void Event(string type, string jsonFields = null)
+        public static void Event(string type, string jsonFields = null) =>
+            EventAt(FrameRecorder.Now, (uint)Time.frameCount, type, jsonFields);
+
+        private static void EventAt(double t, uint frame, string type, string jsonFields)
         {
-            double t = FrameRecorder.Now;
-            string line = "{\"t\":" + t.ToString("R", CultureInfo.InvariantCulture) + ",\"frame\":" + Time.frameCount +
+            string line = "{\"t\":" + t.ToString("R", CultureInfo.InvariantCulture) +
+                          ",\"frame\":" + frame.ToString(CultureInfo.InvariantCulture) +
                           ",\"type\":\"" + type + "\"" + (string.IsNullOrEmpty(jsonFields) ? "" : "," + jsonFields) + "}";
             _events.Enqueue((t, line));
             double keep = t - Math.Max(30, CuConfig.BufferSeconds.Value) - 60;
@@ -151,24 +155,30 @@ namespace CuProf
         }
 
         /// <summary>Called after each committed frame: spike detection and delayed spike dumps.</summary>
-        public static void AfterFrame(double now, float frameMs)
+        public static void AfterFrame(double now, float frameMs) =>
+            AfterFrame(now, (uint)Time.frameCount, frameMs, frameMs >= CuConfig.SpikeThresholdMs.Value);
+
+        internal static void AfterFrame(double now, uint frame, float frameMs, bool isSpike)
         {
+            if (isSpike) EventAt(now, frame, "spike", "\"ms\":" + frameMsJson(frameMs));
+
             if (_spikePending && now >= _spikeTime + CuConfig.SpikePostSeconds.Value)
             {
                 _spikePending = false;
                 // Anchor the pre-window at the spike frame's start: a 60 s frame must not swallow the history before it.
                 double seconds = CuConfig.SpikePreSeconds.Value + (now - _spikeStart);
                 Dump(seconds, "spike", $"\"spikeMs\":{frameMsJson(_spikeMs)},\"spikeTime\":{_spikeTime.ToString("R", CultureInfo.InvariantCulture)}" +
-                                       $",\"spikeStart\":{_spikeStart.ToString("R", CultureInfo.InvariantCulture)}");
+                                       $",\"spikeStart\":{_spikeStart.ToString("R", CultureInfo.InvariantCulture)}" +
+                                       $",\"spikeFrame\":{_spikeFrame.ToString(CultureInfo.InvariantCulture)}");
             }
 
-            if (!CuConfig.SpikeAutoDump.Value || _spikePending || frameMs < CuConfig.SpikeThresholdMs.Value) return;
-            Event("spike", "\"ms\":" + frameMsJson(frameMs));
+            if (!isSpike || !CuConfig.SpikeAutoDump.Value || _spikePending) return;
             if (now < _cooldownUntil || now < _ignoreUntil || _spikeCount >= CuConfig.SpikeMaxPerRun.Value) return;
             _spikePending = true;
             _spikeTime = now;
             _spikeStart = now - frameMs / 1000.0;
             _spikeMs = frameMs;
+            _spikeFrame = frame;
             _spikeCount++;
             _cooldownUntil = now + CuConfig.SpikeCooldownSeconds.Value;
         }

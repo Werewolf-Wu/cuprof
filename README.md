@@ -43,6 +43,34 @@ overloads that call each other are not double counted).
 - Runtime patching (`cuprof time`) works for most methods, but Mono may already have inlined very small methods into
   callers compiled earlier; for tiny wrappers use `ExtraTargets` in the config and restart.
 
+### Spike diagnostics
+
+Enable these startup options under `[Probes]`, then export with F4, F5, or auto-dump:
+
+| Option | What `--worst N` reports |
+|---|---|
+| `FrameBreakdown = true` | Wall time across Unity subsystems and the gaps between their markers, including the longest gap. Works without `EngineStagesDetail`. |
+| `MainThreadCpuTimes = true` | Windows main-thread CPU time for the frame and, with a valid breakdown, before the first phase. Low CPU time does not distinguish waiting, being ready to run, or a GPU stall. |
+| `ModCallbackTargets = CasualtiesMP\|Together.Plugin` | Total wall time, call count, and longest single call for each selected callback. Separate multiple targets with `;`. Requires `ModProfiler`; callback time overlaps `Mod/*` and `Loop/*`. |
+| `EtwSpikeMarkers = true` | Optional Windows x64 ETW marker identity and frame endpoint offsets. Requires `CuProf.Etw.dll` next to `CuProf.dll`. |
+
+These probes are off by default. A gap describes time between observed markers, not necessarily time outside Unity.
+Use `--worst N --json` for structured diagnostics.
+
+For scheduler evidence, build the optional helper from an x64 Native Tools Command Prompt:
+
+```bat
+cl /nologo /O2 /MT /LD /D_WIN32_WINNT=0x0A00 /Fo"%TEMP%\cuprof-etw.obj" /Fe"%TEMP%\CuProf.Etw.dll" tools\windows\cuprof-etw.cpp advapi32.lib /link /IMPLIB:"%TEMP%\CuProf.Etw.lib"
+```
+
+After placing the helper alongside `CuProf.dll`, enable `EtwSpikeMarkers` and restart the game.
+From an administrator prompt in the repo, check `wpr -status` and leave any existing recording alone.
+Run `wpr -start CPU -start "%CD%\tools\windows\CuProf.wprp!CuProf" -filemode`, reproduce the spike and export,
+then run `wpr -stop "%TEMP%\cuprof-spikes.etl"`. In WPA **Generic Events**, match `CuProf/FrameSpike` by
+PID, TID, frame number, and `frameEndTick`. Subtract the midpoint of each reported offset range from the
+event time to locate the frame in **CPU Usage (Precise)**; the range bounds are the alignment uncertainty.
+CuProf records a send attempt, not proof that the event reached the trace.
+
 ## Output
 Each export is a folder in `BepInEx/CuProf/<date-time>_<sp|host|client>_<dump|rec|spike>/`:
 
@@ -56,13 +84,15 @@ Each export is a folder in `BepInEx/CuProf/<date-time>_<sp|host|client>_<dump|re
 Typical size: ~4 KB/s compressed in the menu, ~14 KB/s in a multiplayer world.
 
 **Triggers:** manual recording (unlimited length, streamed by a background thread), dump of the rolling buffer
-(`BufferSeconds`, default 120 s), and automatic spike snapshots (frame > 200 ms → 20 s before the spike frame started + 5 s after,
-cooldown 60 s, max 10 per run, ignored for 10 s after scene loads). The census scan counts one type per frame to avoid a hitch.
+(`BufferSeconds`, default 120 s), and automatic spike snapshots (frame ≥ 200 ms → 20 s before the spike frame started + 5 s after,
+cooldown 60 s, max 10 per run, ignored for 10 s after scene loads). Every threshold-crossing frame is flagged and
+logged, even when auto-dump is disabled or a snapshot is pending. Auto-dumps identify the triggering frame separately.
+The census scan counts one type per frame to avoid a hitch.
 
 ### Reading the data
 ```
 uv run tools/cuprof.py <session>               # summary: fps, 1% low, top sections, top messages
-uv run tools/cuprof.py <session> --worst 3     # all sections of the 3 slowest frames + time not covered by Engine/* stages
+uv run tools/cuprof.py <session> --worst 3     # slowest frames with sections and available spike diagnostics
 uv run tools/cuprof.py <session> --csv         # frames.csv, sections.csv, net.csv, net_msgs.csv, section_summary.csv
 uv run --with pandas --with pyarrow tools/cuprof.py <session> --parquet
 ```

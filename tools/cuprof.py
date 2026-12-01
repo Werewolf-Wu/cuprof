@@ -18,6 +18,7 @@ Python API:
     s.frames      -> list of dict (fixed columns)
     s.sections    -> list of (frame_index_in_session, section_id, ms, calls)
     s.section_names, s.net, s.net_msgs, s.events, s.manifest
+    s.frame_diagnostics -> decoded trailer dicts keyed by frame row
 """
 from __future__ import annotations
 
@@ -44,6 +45,15 @@ FRAME_FIELDS = ["frame", "time", "frameMs", "cpuMainMs", "gpuMs", "timeScale",
 SECTION_ENTRY_V1 = struct.Struct("<HfH")   # format v1: u16 calls (saturates at 65535)
 SECTION_ENTRY = struct.Struct("<HfI")      # format v2: u32 calls
 SUPPORTED_VERSIONS = (1, 2)
+DIAGNOSTICS_HEADER = struct.Struct("<4sBqq")
+WALL_ENTRY = struct.Struct("<5qBHHqq")
+TIMING_PAIR = struct.Struct("<qq")
+CALLBACK_COUNT = struct.Struct("<H")
+CALLBACK_ENTRY = struct.Struct("<Hq")
+WALL_KEYS = ("beforeFirstPhaseTicks", "measuredChildrenTicks", "insidePhaseGapsTicks",
+             "betweenPhasesTicks", "afterLastPhaseTicks")
+GAP_KINDS = ("none", "beforeFirstPhase", "insidePhase", "betweenPhases", "afterLastPhase")
+UNKNOWN_PHASE = 0xffff
 
 # u32 len, f64 time, u32 frame, f32 interval, u8 status role transport players, u16 serverTick,
 # u8 quality reserved, f32 localPing avgPeerPing maxPeerPing upBps downBps upPps downPps loss,
@@ -70,6 +80,7 @@ class Session:
     events: list = field(default_factory=list)
     truncated: bool = False
     version: int = 0
+    frame_diagnostics: dict = field(default_factory=dict)
 
     @property
     def section_names(self) -> list:
@@ -87,7 +98,8 @@ class Session:
 def _read_file(path: str) -> tuple[bytes, bool]:
     """Returns (data, truncated). Tolerates gzip streams cut off by a crash."""
     if os.path.exists(path + ".gz"):
-        raw = open(path + ".gz", "rb").read()
+        with open(path + ".gz", "rb") as f:
+            raw = f.read()
         d = zlib.decompressobj(16 + zlib.MAX_WBITS)
         try:
             data = d.decompress(raw)
@@ -102,7 +114,8 @@ def _read_file(path: str) -> tuple[bytes, bool]:
                     break
             return bytes(out), True
     if os.path.exists(path):
-        return open(path, "rb").read(), False
+        with open(path, "rb") as f:
+            return f.read(), False
     return b"", False
 
 
@@ -117,6 +130,77 @@ def _check_header(data: bytes, kind: int, name: str) -> int:
     return version
 
 
+def _decode_diagnostics(data, pos, end, frequency, session, section_start):
+    if end - pos < 4 or data[pos:pos + 4] != b"DIA1":
+        return None
+    if end - pos >= 5 and data[pos + 4] & ~0x0f:
+        return None
+    if end - pos < DIAGNOSTICS_HEADER.size:
+        raise ValueError("short diagnostics header")
+    _, flags, start, stop = DIAGNOSTICS_HEADER.unpack_from(data, pos)
+    if start < -1 or stop < 0 or stop < start or (start == -1 and flags & 0x09):
+        raise ValueError("invalid frame endpoints")
+    pos += DIAGNOSTICS_HEADER.size
+    out = {"startTick": start, "endTick": stop, "tickFrequency": frequency}
+    if flags & 1:
+        if end - pos < WALL_ENTRY.size:
+            raise ValueError("short wall breakdown")
+        *counts, kind, from_phase, to_phase, offset, duration = WALL_ENTRY.unpack_from(data, pos)
+        span = stop - start
+        gaps = (0, counts[0], counts[2], counts[3], counts[4])
+        if (min(counts) < 0 or sum(counts) != span or kind >= len(gaps)
+                or offset < 0 or duration < 0 or offset + duration > span or duration > gaps[kind]):
+            raise ValueError("invalid wall breakdown")
+        if kind == 0:
+            if offset or any(gaps) or (from_phase, to_phase) != (UNKNOWN_PHASE, UNKNOWN_PHASE):
+                raise ValueError("invalid empty gap")
+        elif duration == 0:
+            raise ValueError("empty longest gap")
+        out["wall"] = {**dict(zip(WALL_KEYS, counts)), "longestGapKind": kind,
+                       "fromPhase": from_phase, "toPhase": to_phase,
+                       "gapStartOffsetTicks": offset, "gapDurationTicks": duration}
+        pos += WALL_ENTRY.size
+    if flags & 0x02:
+        if end - pos < TIMING_PAIR.size:
+            raise ValueError("short CPU samples")
+        main, first = TIMING_PAIR.unpack_from(data, pos)
+        if min(main, first) < -1:
+            raise ValueError("invalid CPU samples")
+        out.update(mainThreadCpu100ns=main, beforeFirstPhaseCpu100ns=first)
+        pos += TIMING_PAIR.size
+    if flags & 0x04:
+        if end - pos < CALLBACK_COUNT.size:
+            raise ValueError("short callback count")
+        count, = CALLBACK_COUNT.unpack_from(data, pos)
+        pos += CALLBACK_COUNT.size
+        if not count or end - pos < count * CALLBACK_ENTRY.size:
+            raise ValueError("invalid callback count")
+        sections = set()
+        for i in range(section_start, len(session.sections)):
+            _, sid, _, calls = session.sections[i]
+            if calls > 0:
+                sections.add(sid)
+        callbacks = {}
+        previous_id = -1
+        for _ in range(count):
+            sid, ticks = CALLBACK_ENTRY.unpack_from(data, pos)
+            if (sid <= previous_id or ticks < 0 or sid not in sections
+                    or not session.section_name(sid).startswith("Callback/")):
+                raise ValueError("invalid callback measurement")
+            callbacks[sid] = ticks
+            previous_id = sid
+            pos += CALLBACK_ENTRY.size
+        out["callbackMaxTicks"] = callbacks
+    if flags & 0x08:
+        if end - pos < TIMING_PAIR.size:
+            raise ValueError("short ETW interval")
+        emit_start, emit_end = TIMING_PAIR.unpack_from(data, pos)
+        if not stop <= emit_start <= emit_end:
+            raise ValueError("invalid ETW interval")
+        out["etw"] = {"emitStartTick": emit_start, "emitEndTick": emit_end}
+    return out
+
+
 def load(path: str) -> Session:
     with open(os.path.join(path, "manifest.json"), encoding="utf-8") as f:
         manifest = json.load(f)
@@ -129,21 +213,39 @@ def load(path: str) -> Session:
     pos = 8 if data else 0
     n = len(data)
     row = 0
-    while pos + FRAME_HEADER.size <= n:
+    metadata = manifest.get("frameDiagnostics")
+    frequency = (metadata.get("tickFrequency") if s.version == 2 and isinstance(metadata, dict)
+                 and metadata.get("version") == 1 else None)
+    if type(frequency) is not int or not 0 < frequency <= (1 << 63) - 1:
+        frequency = None
+    while pos < n:
+        if n - pos < FRAME_HEADER.size:
+            s.truncated = True
+            break
         vals = FRAME_HEADER.unpack_from(data, pos)
-        length = vals[0]
-        if length < FRAME_HEADER.size or pos + length > n:
+        end = pos + vals[0]
+        p = pos + FRAME_HEADER.size
+        section_end = p + vals[-1] * entry.size
+        if section_end > end or end > n:
             s.truncated = True
             break
         rec = dict(zip(FRAME_FIELDS, vals[1:-1]))
         del rec["_reserved"]
         s.frames.append(rec)
-        p = pos + FRAME_HEADER.size
+        section_start = len(s.sections)
         for _ in range(vals[-1]):
             sid, ms, calls = entry.unpack_from(data, p)
             s.sections.append((row, sid, ms, calls))
             p += entry.size
-        pos += length
+        if frequency and p < end:
+            try:
+                diagnostic = _decode_diagnostics(data, p, end, frequency, s, section_start)
+            except ValueError:
+                s.truncated = True
+            else:
+                if diagnostic is not None:
+                    s.frame_diagnostics[row] = diagnostic
+        pos = end
         row += 1
 
     data, trunc = _read_file(os.path.join(path, "net.bin"))
@@ -232,35 +334,125 @@ def message_totals(s: Session) -> list[tuple[str, str, int, int, float]]:
     return out
 
 
+def _report_diagnostics(raw, metadata, sections):
+    start, end, frequency = (raw[k] for k in ("startTick", "endTick", "tickFrequency"))
+    out = {"startTick": start, "endTick": end, "tickFrequency": frequency}
+    scale = 1000.0 / frequency
+    wall = raw.get("wall")
+    if wall is not None:
+        names = metadata.get("phaseNames")
+
+        def phase_name(pid):
+            if pid == UNKNOWN_PHASE:
+                return None
+            if isinstance(names, list) and pid < len(names) and isinstance(names[pid], str) and names[pid]:
+                return names[pid]
+            return f"phase#{pid}"
+
+        out["wall"] = {key[:-5] + "Ms": wall[key] * scale for key in WALL_KEYS}
+        out["wall"]["longestGap"] = {
+            "kind": GAP_KINDS[wall["longestGapKind"]],
+            "fromPhase": phase_name(wall["fromPhase"]), "toPhase": phase_name(wall["toPhase"]),
+            "startOffsetMs": wall["gapStartOffsetTicks"] * scale, "durationMs": wall["gapDurationTicks"] * scale,
+        }
+    elif metadata.get("frameBreakdown") is True:
+        out["wall"] = None
+    for key in ("mainThreadCpu", "beforeFirstPhaseCpu"):
+        value = raw.get(key + "100ns")
+        if value is not None:
+            out[key + "Ms"] = None if value == -1 else value / 10000.0
+    maxima = raw.get("callbackMaxTicks")
+    if maxima:
+        callbacks = [{"section": name, "totalMs": ms, "calls": calls, "maxMs": maxima[sid] * scale}
+                     for sid, name, ms, calls in sections if sid in maxima and calls > 0]
+        callbacks.sort(key=lambda item: (-item["maxMs"], item["section"]))
+        out["callbacks"] = callbacks
+    etw = raw.get("etw")
+    if etw is not None:
+        a, b = etw["emitStartTick"], etw["emitEndTick"]
+        out["etw"] = {
+            "processId": metadata.get("processId"), "mainThreadId": metadata.get("mainThreadId"),
+            **etw, "alignmentWidthMs": (b - a) * scale,
+            "frameStartBeforeEventMs": [(a - start) * scale, (b - start) * scale],
+            "frameEndBeforeEventMs": [(a - end) * scale, (b - end) * scale],
+        }
+    return out
+
+
 def worst_frames(s: Session, n: int = 3) -> list[dict]:
     """The n slowest frames with all their sections (sorted by ms) and the time not covered by Engine/* stages."""
-    by_row: dict[int, list] = {}
-    for r, sid, ms, c in s.sections:
-        by_row.setdefault(r, []).append((s.section_name(sid), ms, c))
     rows = sorted(range(len(s.frames)), key=lambda r: s.frames[r]["frameMs"], reverse=True)[:n]
+    by_row = {r: [] for r in rows}
+    for r, sid, ms, calls in s.sections:
+        entries = by_row.get(r)
+        if entries is not None:
+            entries.append((sid, s.section_name(sid), ms, calls))
     out = []
     for r in rows:
         f = s.frames[r]
-        secs = sorted(by_row.get(r, []), key=lambda x: x[1], reverse=True)
-        engine = sum(ms for name, ms, _ in secs if name.startswith("Engine/"))
-        out.append({"row": r, **f, "engineMs": engine,
-                    "untimedMs": f["frameMs"] - engine if engine > 0 else None,
-                    "sections": [{"section": a, "ms": b, "calls": c} for a, b, c in secs]})
+        secs = by_row[r]
+        secs.sort(key=lambda x: x[2], reverse=True)
+        engine = sum(ms for _, name, ms, _ in secs if name.startswith("Engine/"))
+        result = {"row": r, **f, "engineMs": engine,
+                  "untimedMs": f["frameMs"] - engine if engine > 0 else None,
+                  "sections": [{"section": name, "ms": ms, "calls": calls} for _, name, ms, calls in secs]}
+        raw = s.frame_diagnostics.get(r)
+        if raw is not None:
+            result["diagnostics"] = _report_diagnostics(raw, s.manifest["frameDiagnostics"], secs)
+        out.append(result)
     return out
 
 
 def print_worst(s: Session, n: int, limit: int = 40) -> None:
     t0 = s.frames[0]["time"] if s.frames else 0.0
     for w in worst_frames(s, n):
+        timing = (f"cpu {w['cpuMainMs']:.1f}  gpu {w['gpuMs']:.1f}" if w["cpuMainMs"] or w["gpuMs"]
+                  else "CPU/GPU frame timing unavailable")
         print(f"\nframe {w['frame']} (row {w['row']}, t={w['time'] - t0:+.2f} s from session start): {w['frameMs']:.1f} ms   "
-              f"cpu {w['cpuMainMs']:.1f}  gpu {w['gpuMs']:.1f}  gc {w['gc0']}/{w['gc1']}/{w['gc2']}  "
+              f"{timing}  gc {w['gc0']}/{w['gc1']}/{w['gc2']}  "
               f"mono {w['monoUsedBytes'] / 2**20:.0f} MiB  entities {w['entities']}  chunks {w['visibleChunks']}  fixedSteps {w['fixedSteps']}")
-        if w["untimedMs"] is not None:
+        diagnostic = w.get("diagnostics", {})
+        wall = diagnostic.get("wall")
+        if wall is not None:
+            print(f"    Wall: before first phase {wall['beforeFirstPhaseMs']:.2f} ms, "
+                  f"children {wall['measuredChildrenMs']:.2f} ms, inside gaps {wall['insidePhaseGapsMs']:.2f} ms, "
+                  f"between phases {wall['betweenPhasesMs']:.2f} ms, after last phase {wall['afterLastPhaseMs']:.2f} ms")
+            gap = wall["longestGap"]
+            phases = " -> ".join(p for p in (gap["fromPhase"], gap["toPhase"]) if p is not None)
+            label = f"{gap['kind']} ({phases})" if phases else gap["kind"]
+            print(f"    Longest gap: {label}, +{gap['startOffsetMs']:.2f} ms, {gap['durationMs']:.2f} ms")
+        elif "wall" in diagnostic:
+            print("    Frame breakdown unavailable for this frame")
+        elif w["untimedMs"] is not None:
             print(f"    {w['untimedMs']:10.2f} ms  {'':>9}   untimed (frame - sum of Engine/* stages)")
-        for e in w["sections"][:limit]:
+
+        if "mainThreadCpuMs" in diagnostic:
+            main = diagnostic["mainThreadCpuMs"]
+            before = diagnostic["beforeFirstPhaseCpuMs"]
+            print(f"    Windows main-thread CPU: frame {_optional_ms(main)}, before first phase {_optional_ms(before)}")
+        etw = diagnostic.get("etw")
+        if etw is not None:
+            a, b = etw["frameStartBeforeEventMs"]
+            c, d = etw["frameEndBeforeEventMs"]
+            width = etw["alignmentWidthMs"]
+            coarse = " (ETW alignment coarse)" if width > 2 else ""
+            print(f"    ETW CuProf/FrameSpike: PID {etw['processId']} TID {etw['mainThreadId']}, "
+                  f"frame {w['frame']}, end tick {diagnostic['endTick']}, attempted{coarse}")
+            print(f"        Before event: frame start [{a:.3f}, {b:.3f}] ms, frame end [{c:.3f}, {d:.3f}] ms")
+
+        callbacks = diagnostic.get("callbacks", [])
+        for item in callbacks:
+            print(f"    {item['totalMs']:10.2f} ms  {item['calls']:9}x  {item['section']}  (max {item['maxMs']:.2f} ms)")
+        shown = {item["section"] for item in callbacks}
+        sections = [entry for entry in w["sections"] if entry["section"] not in shown] if shown else w["sections"]
+        for e in sections[:limit]:
             print(f"    {e['ms']:10.2f} ms  {e['calls']:9}x  {e['section']}")
-        if len(w["sections"]) > limit:
-            print(f"    ... {len(w['sections']) - limit} more")
+        if len(sections) > limit:
+            print(f"    ... {len(sections) - limit} more")
+
+
+def _optional_ms(value):
+    return "unavailable" if value is None else f"{value:.2f} ms"
 
 
 # ---------------------------------------------------------------- export
@@ -336,6 +528,10 @@ def main(argv=None) -> int:
         "topMessages": [dict(zip(["message", "dir", "count", "bytes", "handlerMs"], r)) for r in message_totals(s)[:a.top]],
         "events": len(s.events),
     }
+    trigger = m.get("trigger")
+    trigger_frame = trigger.get("spikeFrame") if isinstance(trigger, dict) else None
+    if type(trigger_frame) is int:
+        summary["triggerFrame"] = trigger_frame
     if a.worst:
         summary["worstFrames"] = worst_frames(s, a.worst)
 
@@ -344,6 +540,8 @@ def main(argv=None) -> int:
     else:
         fs = summary["frameStats"]
         print(f"{summary['session']}  reason={summary['reason']}  game={summary['game']}  format=v{s.version}  truncated={s.truncated}")
+        if "triggerFrame" in summary:
+            print(f"  Auto-dump trigger frame: {summary['triggerFrame']}")
         if fs:
             print(f"  {fs['frames']} frames / {fs['seconds']:.1f} s   avg {fs['avgFps']:.1f} fps   1% low {fs['onePctLowFps']:.1f}   "
                   f"p50 {fs['p50Ms']:.2f} ms  p99 {fs['p99Ms']:.2f} ms  max {fs['maxMs']:.1f} ms")

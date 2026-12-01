@@ -19,6 +19,16 @@ namespace CuProf.Core
         public static void Prefix(out long __state) { __state = Sections.Begin(Id); }
         // Finalizer (not postfix): also runs when the original throws, so calls/time stay correct.
         public static void Finalizer(long __state) { Sections.End(Id, __state); }
+
+        public static void CallbackPrefix(out long __state)
+        {
+            __state = Sections.IsMainThread ? Sections.Begin(Id) : 0;
+        }
+
+        public static void CallbackFinalizer(long __state)
+        {
+            if (Sections.IsMainThread) Sections.EndCallback(Id, __state);
+        }
     }
 
     /// <summary>Fallback used if slot patching is unavailable: one lookup per call via __originalMethod.</summary>
@@ -43,8 +53,10 @@ namespace CuProf.Core
             typeof(D8), typeof(D9), typeof(DA), typeof(DB), typeof(DC), typeof(DD), typeof(DE), typeof(DF),
         };
 
-        private static readonly Dictionary<int, (HarmonyMethod pre, HarmonyMethod post)> _slotCache = new Dictionary<int, (HarmonyMethod, HarmonyMethod)>();
-        private static readonly HashSet<(MethodBase, int)> _patched = new HashSet<(MethodBase, int)>();
+        private const int SlotCount = 4096;
+        private static readonly Dictionary<(int id, bool callback), (HarmonyMethod pre, HarmonyMethod post)> _slotCache =
+            new Dictionary<(int, bool), (HarmonyMethod, HarmonyMethod)>();
+        private static readonly Dictionary<(MethodBase, int), bool> _patched = new Dictionary<(MethodBase, int), bool>();
         public static readonly List<string> PatchedDescriptions = new List<string>();
         public static readonly List<string> Failures = new List<string>();
         private static bool _slotsBroken;
@@ -54,28 +66,46 @@ namespace CuProf.Core
         public static int PatchedCount => _patched.Count;
 
         /// <summary>Times <paramref name="target"/> into section <paramref name="section"/>. Returns the section id or -1.</summary>
-        public static int Time(MethodBase target, string section)
+        public static int Time(MethodBase target, string section) => Time(target, section, callback: false);
+
+        internal static int TimeCallback(MethodBase target, string section) => Time(target, section, callback: true);
+
+        private static int Time(MethodBase target, string section, bool callback)
         {
             if (target == null) return -1;
             string label = target.DeclaringType?.FullName + "." + target.Name;
+            if (callback) label += " for " + section;
             string why = Unpatchable(target);
             if (why != null)
             {
+                if (callback) return ReportPatchFailure(label, why);
                 Failures.Add(label + " (" + why + ")");
                 return -1;
             }
             int id = Sections.GetOrAdd(section);
-            if (!_patched.Add((target, id))) return id;
+            var key = (target, id);
+            if (!_patched.TryAdd(key, callback))
+            {
+                if (!callback || _patched[key]) return id;
+                return ReportPatchFailure(label, "method and section already timed without callback diagnostics");
+            }
+
+            bool useSlot = !_slotsBroken && id < SlotCount;
+            if (callback && !useSlot)
+            {
+                _patched.Remove(key);
+                return ReportPatchFailure(label, _slotsBroken ? "slot patching is unavailable" : $"slot limit ({SlotCount}) exceeded");
+            }
             try
             {
-                if (!_slotsBroken && id < 4096)
+                if (useSlot)
                 {
                     try
                     {
-                        var (pre, post) = SlotFor(id);
+                        var (pre, post) = SlotFor(id, callback);
                         Harmony.Patch(target, prefix: pre, finalizer: post);
                     }
-                    catch (Exception e)
+                    catch (Exception e) when (!callback)
                     {
                         // Unpatched by Harmony on failure; fall back to the lookup-based timer from now on.
                         _slotsBroken = true;
@@ -87,16 +117,22 @@ namespace CuProf.Core
                 {
                     PatchByMethod(target, id);
                 }
+                if (callback) Sections.RegisterCallback(id);
                 PatchedDescriptions.Add(section + "  <=  " + target.DeclaringType?.FullName + "." + Signature(target));
                 return id;
             }
             catch (Exception e)
             {
-                _patched.Remove((target, id));
-                Failures.Add(label + ": " + e.Message);
-                Plugin.Log.LogWarning("Could not patch " + label + ": " + e.Message);
-                return -1;
+                _patched.Remove(key);
+                return ReportPatchFailure(label, e.Message);
             }
+        }
+
+        private static int ReportPatchFailure(string label, string reason)
+        {
+            Failures.Add(label + ": " + reason);
+            Plugin.Log.LogWarning("Could not patch " + label + ": " + reason);
+            return -1;
         }
 
         /// <summary>Why a method cannot be timed, or null.</summary>
@@ -186,14 +222,17 @@ namespace CuProf.Core
                 finalizer: new HarmonyMethod(typeof(ByMethod), nameof(ByMethod.Finalizer)));
         }
 
-        private static (HarmonyMethod, HarmonyMethod) SlotFor(int id)
+        private static (HarmonyMethod, HarmonyMethod) SlotFor(int id, bool callback)
         {
-            if (_slotCache.TryGetValue(id, out var cached)) return cached;
+            var key = (id, callback);
+            if (_slotCache.TryGetValue(key, out var cached)) return cached;
             var t = typeof(Slot<,,>).MakeGenericType(Digits[id & 15], Digits[(id >> 4) & 15], Digits[(id >> 8) & 15]);
-            t.GetField("Id").SetValue(null, id);
-            var pair = (new HarmonyMethod(t.GetMethod("Prefix")) { priority = Priority.First },
-                        new HarmonyMethod(t.GetMethod("Finalizer")) { priority = Priority.Last });
-            _slotCache[id] = pair;
+            t.GetField(nameof(Slot<D0, D0, D0>.Id)).SetValue(null, id);
+            string prefix = callback ? nameof(Slot<D0, D0, D0>.CallbackPrefix) : nameof(Slot<D0, D0, D0>.Prefix);
+            string finalizer = callback ? nameof(Slot<D0, D0, D0>.CallbackFinalizer) : nameof(Slot<D0, D0, D0>.Finalizer);
+            var pair = (new HarmonyMethod(t.GetMethod(prefix)) { priority = Priority.First },
+                        new HarmonyMethod(t.GetMethod(finalizer)) { priority = Priority.Last });
+            _slotCache[key] = pair;
             return pair;
         }
 

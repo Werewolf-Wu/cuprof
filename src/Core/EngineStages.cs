@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using CuProf.Probes;
 using UnityEngine.LowLevel;
 
 namespace CuProf.Core
@@ -46,6 +47,8 @@ namespace CuProf.Core
         public static readonly List<string> Installed = new List<string>();
         public static readonly List<string> Missing = new List<string>();
         public static int DetailCount { get; private set; }
+        internal static FrameBreakdown Breakdown { get; private set; }
+        internal static string[] PhaseNames { get; private set; } = Array.Empty<string>();
 
         public static int FixedStepsThisFrame() => _physics2DId >= 0 ? Sections.Calls[_physics2DId] : 0;
 
@@ -55,10 +58,19 @@ namespace CuProf.Core
         }
 
         /// <summary>Installs the frame-end node (always), stage markers and optionally per-subsystem markers.</summary>
-        public static void Install(bool stages, bool detail, Action frameEnd)
+        public static void Install(bool stages, bool detail, Action frameEnd) =>
+            Install(stages, detail, false, frameEnd);
+
+        internal static void Install(bool stages, bool detail, bool breakdown, Action frameEnd)
         {
             var loop = PlayerLoop.GetCurrentPlayerLoop();
             var subs = loop.subSystemList;
+            int post = IndexOf(subs, "PostLateUpdate");
+            if (breakdown && (post < 0 || post >= ushort.MaxValue || subs[post].subSystemList == null || frameEnd == null))
+            {
+                Plugin.Log.LogWarning("FrameBreakdown disabled: no measurable PostLateUpdate commit point.");
+                breakdown = false;
+            }
             if (subs == null) return;
 
             if (stages)
@@ -90,9 +102,14 @@ namespace CuProf.Core
                 }
             }
 
-            if (detail) InstallDetail(subs);
-
-            int post = IndexOf(subs, "PostLateUpdate");
+            FrameBreakdown wall = null;
+            string[] phaseNames = null;
+            if (breakdown)
+            {
+                (wall, phaseNames) = InstallBreakdown(subs, post, detail);
+                if (detail) InstallDetail(subs, post + 1);
+            }
+            else if (detail) InstallDetail(subs, 0);
             if (post >= 0 && frameEnd != null)
             {
                 PlayerLoopSystem.UpdateFunction fn = () => frameEnd();
@@ -106,13 +123,69 @@ namespace CuProf.Core
 
             loop.subSystemList = subs;
             PlayerLoop.SetPlayerLoop(loop);
+            if (wall != null)
+            {
+                Breakdown = wall;
+                PhaseNames = phaseNames;
+            }
+        }
+
+        private static (FrameBreakdown, string[]) InstallBreakdown(PlayerLoopSystem[] subs, int post, bool detail)
+        {
+            var wall = new FrameBreakdown((ushort)post);
+            var names = new string[post + 1];
+            for (int pi = 0; pi <= post; pi++)
+            {
+                var parent = subs[pi];
+                var children = parent.subSystemList;
+                if (children == null || parent.type == null) continue;
+                ushort phase = (ushort)pi;
+                names[pi] = parent.type.Name;
+                var list = new List<PlayerLoopSystem>(children.Length * 3 + 2)
+                {
+                    KeepNode(() =>
+                    {
+                        long tick = Stopwatch.GetTimestamp();
+                        if (WindowsTiming.CpuEnabled && wall.IsFirstPhase) WindowsTiming.CaptureFirstPhase();
+                        wall.EnterPhase(phase, tick);
+                    })
+                };
+                for (int i = 0; i < children.Length; i++)
+                {
+                    var child = children[i];
+                    if (child.type == null || child.type == typeof(CuProfMarker)) { list.Add(child); continue; }
+                    int index = i;
+                    int id = detail ? Sections.GetOrAdd("Loop/" + parent.type.Name + "." + child.type.Name) : -1;
+                    if (detail) DetailCount++;
+                    long start = 0;
+                    list.Add(KeepNode(() => wall.EnterChild(phase, index, start = Stopwatch.GetTimestamp())));
+                    list.Add(child);
+                    list.Add(KeepNode(() =>
+                    {
+                        long end = Stopwatch.GetTimestamp();
+                        wall.ExitChild(phase, index, end);
+                        if (id >= 0 && start != 0 && end >= start) Sections.Add(id, end - start);
+                        start = 0;
+                    }));
+                }
+                list.Add(KeepNode(() => wall.ExitPhase(phase, Stopwatch.GetTimestamp())));
+                parent.subSystemList = list.ToArray();
+                subs[pi] = parent;
+            }
+            return (wall, names);
+        }
+
+        private static PlayerLoopSystem KeepNode(PlayerLoopSystem.UpdateFunction fn)
+        {
+            _keepAlive.Add(fn);
+            return Node(fn);
         }
 
         /// <summary>Wraps every subsystem of every top-level PlayerLoop phase as Loop/&lt;Phase&gt;.&lt;System&gt;.
         /// Includes native work and GC that Unity performs inside that system (invisible to Harmony).</summary>
-        private static void InstallDetail(PlayerLoopSystem[] subs)
+        private static void InstallDetail(PlayerLoopSystem[] subs, int firstPhase)
         {
-            for (int pi = 0; pi < subs.Length; pi++)
+            for (int pi = firstPhase; pi < subs.Length; pi++)
             {
                 var parent = subs[pi];
                 var children = parent.subSystemList;

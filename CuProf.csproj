@@ -18,6 +18,7 @@
     <Reference><Private>False</Private></Reference>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <Compile Remove="tests/**/*.cs" />
     <Reference Include="BepInEx"><HintPath>$(BepInExCore)\BepInEx.dll</HintPath></Reference>
     <Reference Include="0Harmony"><HintPath>$(BepInExCore)\0Harmony.dll</HintPath></Reference>
     <Reference Include="Assembly-CSharp"><HintPath>$(ManagedDir)\Assembly-CSharp.dll</HintPath></Reference>

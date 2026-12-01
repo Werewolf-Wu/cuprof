@@ -171,16 +171,37 @@ namespace CuProf.Probes
     internal static class ExtraTargets
     {
         public static readonly List<string> Results = new List<string>();
+        private static List<string> _deferred;
 
         public static void Install(string spec)
         {
             foreach (var entry in CuConfig.SplitList(spec, ';'))
             {
                 if (entry.StartsWith("Together.", StringComparison.Ordinal) && !BepInEx.Bootstrap.Chainloader.PluginInfos.ContainsKey(Plugin.TogetherGuid)) continue; // Together not installed
-                string res = Add(entry, out bool ok);
-                if (!ok) Plugin.Log.LogWarning("ExtraTargets: " + res);
-                else Plugin.Log.LogDebug("ExtraTargets: " + res);
+                // Assemblies that depend on CuProf are loaded after its Awake.
+                int colon = entry.LastIndexOf(':');
+                if (colon > 0 && colon < entry.Length - 1 && TimingPatcher.FindType(entry.Substring(0, colon).Trim()) == null)
+                {
+                    (_deferred ??= new List<string>()).Add(entry);
+                    continue;
+                }
+                InstallEntry(entry);
             }
+        }
+
+        internal static void InstallDeferred()
+        {
+            var pending = _deferred;
+            _deferred = null;
+            if (pending == null) return;
+            foreach (string entry in pending) InstallEntry(entry);
+        }
+
+        private static void InstallEntry(string entry)
+        {
+            string res = Add(entry, out bool ok);
+            if (ok) Plugin.Log.LogDebug("ExtraTargets: " + res);
+            else Plugin.Log.LogWarning("ExtraTargets: " + res);
         }
 
         /// <summary>Times all overloads of one "Type:Method" entry (plus iterator MoveNext). Main thread.</summary>

@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using CuProf.Probes;
 using Unity.Profiling;
 using UnityEngine;
 using UnityEngine.Profiling;
@@ -103,9 +104,19 @@ namespace CuProf.Core
         public static void EndFrame()
         {
             long now = Stopwatch.GetTimestamp();
-            float frameMs = (float)((now - _lastEndTs) * Sections.TicksToMs);
+            long cpuSample = WindowsTiming.ReadCpu();
+            long previous = _lastEndTs;
+            bool hasPrevious = FramesCommitted != 0;
+            float frameMs = (float)((now - previous) * Sections.TicksToMs);
+            var breakdown = EngineStages.Breakdown;
+            var wall = breakdown == null ? default : breakdown.Complete(previous, now, hasPrevious);
             _lastEndTs = now;
             double time = Now;
+            uint frame = (uint)Time.frameCount;
+            bool isSpike = frameMs >= CuConfig.SpikeThresholdMs.Value;
+            var (mainCpu, beforeFirstCpu) = WindowsTiming.CompleteCpu(cpuSample, wall.Valid);
+            var (emitStart, emitEnd) = WindowsTiming.EtwEnabled && hasPrevious && isSpike
+                ? WindowsTiming.EmitSpike(frame, previous, now) : (-1L, -1L);
 
             float cpuMs = 0f, gpuMs = 0f;
             try
@@ -137,13 +148,14 @@ namespace CuProf.Core
             EnsureHudArrays(n);
             int fixedSteps = EngineStages.FixedStepsThisFrame();
 
+            if (isSpike) FrameStats.Flags |= FrameStats.FlagSpike;
             if (Exporter.Recording) FrameStats.Flags |= FrameStats.FlagRecording;
 
             // ---- encode ----
             var w = _w;
             w.Reset();
             w.U32(0);                              // length placeholder
-            w.U32((uint)Time.frameCount);
+            w.U32(frame);
             w.F64(time);
             w.F32(frameMs);
             w.F32(cpuMs);
@@ -188,6 +200,7 @@ namespace CuProf.Core
                 written++;
             }
             unsafe { fixed (byte* p = &w.Buf[countPos]) *(ushort*)p = (ushort)written; }
+            FrameDiagnostics.Write(w, hasPrevious ? previous : -1, now, in wall, mainCpu, beforeFirstCpu, emitStart, emitEnd);
             w.PatchU32(0, (uint)w.Pos);
 
             Ring.Append(w.Buf, w.Pos, time);
@@ -201,7 +214,7 @@ namespace CuProf.Core
             LastMonoUsed = monoUsed; LastGcReserved = gcReserved; LastGcAlloc = gcAlloc;
             LastDrawCalls = dc; LastBatches = bt; LastSetPass = sp;
 
-            Exporter.AfterFrame(time, frameMs);
+            Exporter.AfterFrame(time, frame, frameMs, isSpike);
 
             FrameStats.Flags = 0;
             Sections.ResetFrame();
