@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Threading;
 
 namespace CuProf.Core
@@ -14,11 +15,13 @@ namespace CuProf.Core
         public static long[] Ticks = new long[256];
         public static int[] Calls = new int[256];
         public static int[] Depth = new int[256];
+        internal static long[] MaxCallbackTicks = Array.Empty<long>();
 
         private static string[] _names = new string[256];
         private static volatile int _count;
         private static readonly Dictionary<string, int> _byName = new Dictionary<string, int>(StringComparer.Ordinal);
         private static readonly object _nameLock = new object();
+        private static List<int> _callbackIds;
 
         public static bool Enabled = true;
         public static int MainThreadId;
@@ -26,6 +29,7 @@ namespace CuProf.Core
         public static readonly double TicksToMs = 1000.0 / Stopwatch.Frequency;
 
         public static int Count => _count;
+        internal static IReadOnlyList<int> CallbackIds => (IReadOnlyList<int>)_callbackIds ?? Array.Empty<int>();
 
         public static bool IsMainThread => Thread.CurrentThread.ManagedThreadId == MainThreadId;
 
@@ -69,6 +73,19 @@ namespace CuProf.Core
             var d = new int[size]; Array.Copy(Depth, d, Depth.Length);
             var n = new string[size]; Array.Copy(_names, n, _names.Length);
             Ticks = t; Calls = c; Depth = d; _names = n;
+            if (MaxCallbackTicks.Length != 0) Array.Resize(ref MaxCallbackTicks, size);
+        }
+
+        internal static void RegisterCallback(int id)
+        {
+            var ids = _callbackIds;
+            if (ids == null)
+            {
+                MaxCallbackTicks = new long[Ticks.Length];
+                ids = _callbackIds = new List<int>();
+            }
+            int index = ids.BinarySearch(id);
+            if (index < 0) ids.Insert(~index, id);
         }
 
         /// <summary>Returns a start timestamp, or 0 when nested/disabled. Only the outermost call is timed and counted,
@@ -79,13 +96,20 @@ namespace CuProf.Core
             return Stopwatch.GetTimestamp();
         }
 
-        public static void End(int id, long start)
+        public static void End(int id, long start) => EndTiming(id, start, callback: false);
+
+        internal static void EndCallback(int id, long start) => EndTiming(id, start, callback: true);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void EndTiming(int id, long start, bool callback)
         {
             int d = Depth[id] - 1;
             Depth[id] = d < 0 ? 0 : d;
             if (start == 0) return; // nested or disabled
             Calls[id]++;
-            Ticks[id] += Stopwatch.GetTimestamp() - start;
+            long ticks = Stopwatch.GetTimestamp() - start;
+            Ticks[id] += ticks;
+            if (callback && ticks > MaxCallbackTicks[id]) MaxCallbackTicks[id] = ticks;
         }
 
         /// <summary>Add a measurement directly (e.g. from a probe that does its own timing).</summary>
@@ -103,6 +127,9 @@ namespace CuProf.Core
             Array.Clear(Ticks, 0, n);
             Array.Clear(Calls, 0, n);
             Array.Clear(Depth, 0, n);
+            var ids = _callbackIds;
+            if (ids != null)
+                foreach (int id in ids) MaxCallbackTicks[id] = 0;
         }
     }
 }

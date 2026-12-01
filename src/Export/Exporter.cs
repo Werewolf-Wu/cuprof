@@ -32,6 +32,7 @@ namespace CuProf
         private static Session _rec;
         private static byte[] _recFrames, _recNet;
         private static int _recFramesLen, _recNetLen;
+        private static int _recCallbackCount;
         private static double _recStart;
         public static bool Recording => _rec != null;
         public static double RecordingSeconds => Recording ? FrameRecorder.Now - _recStart : 0;
@@ -41,6 +42,7 @@ namespace CuProf
         private static double _spikeTime, _spikeStart, _cooldownUntil, _ignoreUntil;
         private static int _spikeCount;
         private static float _spikeMs;
+        private static uint _spikeFrame;
 
         public static string LastExportPath = "";
         public static double LastExportTime = -100;
@@ -86,14 +88,25 @@ namespace CuProf
         // ------------------------------------------------------------ events
 
         /// <summary>Adds an event line. <paramref name="jsonFields"/> are extra JSON members without braces.</summary>
-        public static void Event(string type, string jsonFields = null)
+        public static void Event(string type, string jsonFields = null) =>
+            EventAt(FrameRecorder.Now, (uint)Time.frameCount, type, jsonFields);
+
+        private static void EventAt(double t, uint frame, string type, string jsonFields)
         {
-            double t = FrameRecorder.Now;
-            string line = "{\"t\":" + t.ToString("R", CultureInfo.InvariantCulture) + ",\"frame\":" + Time.frameCount +
-                          ",\"type\":\"" + type + "\"" + (string.IsNullOrEmpty(jsonFields) ? "" : "," + jsonFields) + "}";
+            string line = EventLine(t, frame, type, jsonFields);
             _events.Enqueue((t, line));
             double keep = t - Math.Max(30, CuConfig.BufferSeconds.Value) - 60;
             while (_events.Count > 0 && (_events.Peek().t < keep || _events.Count > 20000)) _events.Dequeue();
+            RecordEvent(line);
+        }
+
+        private static string EventLine(double t, uint frame, string type, string fields) =>
+            "{\"t\":" + t.ToString("R", CultureInfo.InvariantCulture) +
+            ",\"frame\":" + frame.ToString(CultureInfo.InvariantCulture) +
+            ",\"type\":\"" + type + "\"" + (string.IsNullOrEmpty(fields) ? "" : "," + fields) + "}";
+
+        private static void RecordEvent(string line)
+        {
             if (_rec != null)
             {
                 var s = _rec;
@@ -113,6 +126,8 @@ namespace CuProf
         public static void OnFrameRecord(byte[] buf, int len)
         {
             if (_rec == null) return;
+            // Queue the new section names before any chunk can contain their callback IDs.
+            if (_recCallbackCount != Sections.CallbackIds.Count) PeriodicManifest();
             if (_recFramesLen + len > ChunkSize) FlushFrames();
             if (len > ChunkSize)
             {
@@ -151,29 +166,38 @@ namespace CuProf
         }
 
         /// <summary>Called after each committed frame: spike detection and delayed spike dumps.</summary>
-        public static void AfterFrame(double now, float frameMs)
+        public static void AfterFrame(double now, float frameMs) =>
+            AfterFrame(now, (uint)Time.frameCount, frameMs, frameMs >= CuConfig.SpikeThresholdMs.Value);
+
+        internal static void AfterFrame(double now, uint frame, float frameMs, bool isSpike)
         {
+            if (isSpike && Recording) RecordEvent(SpikeEvent(now, frame, frameMs));
+
             if (_spikePending && now >= _spikeTime + CuConfig.SpikePostSeconds.Value)
             {
                 _spikePending = false;
                 // Anchor the pre-window at the spike frame's start: a 60 s frame must not swallow the history before it.
                 double seconds = CuConfig.SpikePreSeconds.Value + (now - _spikeStart);
                 Dump(seconds, "spike", $"\"spikeMs\":{frameMsJson(_spikeMs)},\"spikeTime\":{_spikeTime.ToString("R", CultureInfo.InvariantCulture)}" +
-                                       $",\"spikeStart\":{_spikeStart.ToString("R", CultureInfo.InvariantCulture)}");
+                                       $",\"spikeStart\":{_spikeStart.ToString("R", CultureInfo.InvariantCulture)}" +
+                                       $",\"spikeFrame\":{_spikeFrame.ToString(CultureInfo.InvariantCulture)}");
             }
 
-            if (!CuConfig.SpikeAutoDump.Value || _spikePending || frameMs < CuConfig.SpikeThresholdMs.Value) return;
-            Event("spike", "\"ms\":" + frameMsJson(frameMs));
+            if (!isSpike || !CuConfig.SpikeAutoDump.Value || _spikePending) return;
             if (now < _cooldownUntil || now < _ignoreUntil || _spikeCount >= CuConfig.SpikeMaxPerRun.Value) return;
             _spikePending = true;
             _spikeTime = now;
             _spikeStart = now - frameMs / 1000.0;
             _spikeMs = frameMs;
+            _spikeFrame = frame;
             _spikeCount++;
             _cooldownUntil = now + CuConfig.SpikeCooldownSeconds.Value;
         }
 
         private static string frameMsJson(float ms) => ms.ToString("0.###", CultureInfo.InvariantCulture);
+
+        private static string SpikeEvent(double time, uint frame, float ms) =>
+            EventLine(time, frame, "spike", "\"ms\":" + frameMsJson(ms));
 
         // ------------------------------------------------------------ public commands
 
@@ -183,8 +207,8 @@ namespace CuProf
             double since = now - Math.Max(1, seconds);
             var frames = FrameRecorder.Ring.CopySince(since, out int frameCount);
             byte[] net = Probes.NetHook.Ring == null ? Array.Empty<byte>() : Probes.NetHook.Ring.CopySince(since, out _);
-            var events = new List<string>();
-            foreach (var e in _events) if (e.t >= since) events.Add(e.line);
+            var events = new List<(double t, string line)>();
+            foreach (var e in _events) if (e.t >= since) events.Add(e);
 
             string dir = NewSessionDir(reason);
             string manifest = Manifest.Build(reason, since, now, frameCount, extraManifest);
@@ -194,7 +218,7 @@ namespace CuProf
                 var s = new Session(dir, gz);
                 s.WriteFrames(frames, frames.Length, false);
                 s.WriteNet(net, net.Length, false);
-                foreach (var line in events) s.WriteEvent(line);
+                WriteSnapshotEvents(s, events, frames);
                 s.WriteManifest(manifest);
                 s.Close();
                 Plugin.Log.LogInfo($"CuProf: wrote {reason} ({frameCount} frames, {frames.Length / 1024} KiB raw) to {dir}");
@@ -202,6 +226,23 @@ namespace CuProf
             LastExportPath = dir;
             LastExportTime = now;
             return dir;
+        }
+
+        private static void WriteSnapshotEvents(Session session, List<(double t, string line)> events, byte[] frames)
+        {
+            // Spike events follow the lifetime of their frame, not the independently capped marker queue.
+            int nextEvent = 0;
+            for (int offset = 0; offset < frames.Length; offset += (int)BitConverter.ToUInt32(frames, offset))
+            {
+                if ((frames[offset + FrameRecorder.FrameFlagsOffset] & FrameStats.FlagSpike) == 0) continue;
+                double time = BitConverter.ToDouble(frames, offset + FrameRecorder.FrameTimeOffset);
+                while (nextEvent < events.Count && events[nextEvent].t <= time)
+                    session.WriteEvent(events[nextEvent++].line);
+                uint frame = BitConverter.ToUInt32(frames, offset + FrameRecorder.FrameNumberOffset);
+                float ms = BitConverter.ToSingle(frames, offset + FrameRecorder.FrameMsOffset);
+                session.WriteEvent(SpikeEvent(time, frame, ms));
+            }
+            while (nextEvent < events.Count) session.WriteEvent(events[nextEvent++].line);
         }
 
         public static string StartRecording()
@@ -214,6 +255,7 @@ namespace CuProf
             _recStart = FrameRecorder.Now;
             _recFrames = Rent(); _recNet = Rent();
             _recFramesLen = _recNetLen = 0;
+            _recCallbackCount = Sections.CallbackIds.Count;
             string initial = Manifest.Build("rec", _recStart, _recStart, 0, null);
             _jobs.Add(() => s.WriteManifest(initial));
             Event("rec_start");
@@ -245,6 +287,7 @@ namespace CuProf
             FlushFrames();
             FlushNet();
             _jobs.Add(() => { s.WriteManifest(manifest); s.Flush(); });
+            _recCallbackCount = Sections.CallbackIds.Count;
         }
 
         private static string NewSessionDir(string reason)

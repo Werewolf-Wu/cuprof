@@ -25,9 +25,14 @@ namespace CuProf
         public static ConfigEntry<string> ExtraTargets;
         public static ConfigEntry<bool> ModProfiler;
         public static ConfigEntry<bool> ModProfilerPerType;
+        public static ConfigEntry<string> ModCallbackTargets;
         public static ConfigEntry<bool> LogProbe;
         public static ConfigEntry<bool> EngineStages;
         public static ConfigEntry<bool> EngineStagesDetail;
+        public static ConfigEntry<bool> FrameBreakdown;
+        public static ConfigEntry<bool> MainThreadCpuTimes;
+        public static ConfigEntry<bool> EtwSpikeMarkers;
+        internal static bool DiagnosticsRequested { get; private set; }
         public static ConfigEntry<bool> RenderCounters;
         public static ConfigEntry<bool> Together;
 
@@ -76,9 +81,15 @@ namespace CuProf
             ExtraTargets = cfg.Bind("Probes", "ExtraTargets", DefaultExtra, "Extra methods to time: 'Namespace.Type:Method;Type:Method'. All overloads are timed into one section; iterator/async methods also time their MoveNext (coroutine steps). Unknown entries are skipped with a warning.");
             ModProfiler = cfg.Bind("Probes", "ModProfiler", true, "Time Update/LateUpdate/FixedUpdate of every other BepInEx plugin's MonoBehaviours.");
             ModProfilerPerType = cfg.Bind("Probes", "ModProfilerPerType", false, "Report other mods per MonoBehaviour type instead of per plugin.");
+            ModCallbackTargets = cfg.Bind("Probes", "ModCallbackTargets", "", "Individual mod callbacks to time: 'pluginGuid|Namespace.Type;...'. Requires ModProfiler.");
             LogProbe = cfg.Bind("Probes", "LogProbe", true, "Count and time BepInEx log lines per source (console logging can cost ~0.5 ms per line).");
             EngineStages = cfg.Bind("Probes", "EngineStages", true, "Insert timing markers into Unity's PlayerLoop (scripts, physics, rendering, UI, audio, vsync wait).");
             EngineStagesDetail = cfg.Bind("Probes", "EngineStagesDetail", false, "Also time every individual PlayerLoop subsystem as Loop/<Parent>.<System> (~260 markers, ~0.1 us each). For diagnosing native engine stalls.");
+            FrameBreakdown = cfg.Bind("Probes", "FrameBreakdown", false, "Account for wall time between frame commits, including gaps between Unity PlayerLoop markers.");
+            MainThreadCpuTimes = cfg.Bind("Probes", "MainThreadCpuTimes", false, "Record Windows main-thread CPU time at frame boundaries.");
+            EtwSpikeMarkers = cfg.Bind("Probes", "EtwSpikeMarkers", false, "Attempt ETW markers for spikes on Windows x64 when CuProf.Etw.dll is installed and the provider is enabled.");
+            DiagnosticsRequested = FrameBreakdown.Value || MainThreadCpuTimes.Value || EtwSpikeMarkers.Value ||
+                                   !string.IsNullOrWhiteSpace(ModCallbackTargets.Value);
             RenderCounters = cfg.Bind("Probes", "RenderCounters", true, "Read Unity ProfilerRecorder counters (draw calls, batches, GC memory) when the player exposes them.");
             Together = cfg.Bind("Probes", "Together", true, "Casualties Together network metrics (only active when the mod is installed).");
 

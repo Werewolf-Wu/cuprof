@@ -18,10 +18,22 @@ namespace CuProf.Probes
     {
         private static readonly string[] Hooks = { "Update", "LateUpdate", "FixedUpdate" };
         public static int Methods, Plugins;
+        private static bool _callbackSelectionResolved;
 
-        public static void Install(bool perType)
+        private sealed class CallbackTarget
+        {
+            internal string Item, Guid;
+            internal bool Found, Timed;
+        }
+
+        public static void Install(bool perType) => Install(perType, "");
+
+        internal static void Install(bool perType, string callbackTargets)
         {
             var sw = Stopwatch.StartNew();
+            var targets = _callbackSelectionResolved ? null : ResolveCallbacks(callbackTargets);
+            _callbackSelectionResolved = true;
+            var pending = targets == null ? null : new List<(MethodInfo Method, List<CallbackTarget> Targets)>();
             var seenAssemblies = new HashSet<Assembly> { typeof(Plugin).Assembly };
             foreach (var kv in Chainloader.PluginInfos)
             {
@@ -40,7 +52,11 @@ namespace CuProf.Probes
                 bool any = false;
                 foreach (var t in types)
                 {
-                    if (t == null || t.IsAbstract || t.ContainsGenericParameters || !typeof(MonoBehaviour).IsAssignableFrom(t)) continue;
+                    if (t == null) continue;
+                    List<CallbackTarget> selected = null;
+                    if (targets != null && t.FullName != null && targets.TryGetValue((asm, t.FullName), out selected))
+                        foreach (var target in selected) target.Found = true;
+                    if (t.IsAbstract || t.ContainsGenericParameters || !typeof(MonoBehaviour).IsAssignableFrom(t)) continue;
                     foreach (var hook in Hooks)
                     {
                         MethodInfo m;
@@ -49,12 +65,61 @@ namespace CuProf.Probes
                         if (m == null) continue;
                         string section = perType ? $"Mod/{pluginName}/{t.Name}" : $"Mod/{pluginName}";
                         if (TimingPatcher.Time(m, section) >= 0) { Methods++; any = true; }
+                        if (selected != null) pending.Add((m, selected));
                     }
                 }
                 if (any) Plugins++;
             }
             Plugin.Log.LogInfo($"ModProfiler: timed {Methods} methods across {Plugins} plugins in {sw.ElapsedMilliseconds} ms");
+
+            if (pending == null) return;
+            foreach (var (method, selected) in pending)
+                foreach (var target in selected)
+                    if (TimingPatcher.TimeCallback(method, $"Callback/{target.Guid}/{method.DeclaringType.FullName}.{method.Name}") >= 0)
+                        target.Timed = true;
+            foreach (var group in targets.Values)
+                foreach (var target in group)
+                    if (!target.Timed)
+                        WarnCallback(target.Item, target.Found ? "no callbacks could be timed" : "type not found in the plugin assembly");
         }
+
+        private static Dictionary<(Assembly, string), List<CallbackTarget>> ResolveCallbacks(string spec)
+        {
+            if (string.IsNullOrWhiteSpace(spec)) return null;
+            var plugins = new Dictionary<string, PluginInfo>(Chainloader.PluginInfos, StringComparer.Ordinal);
+            var targets = new Dictionary<(Assembly, string), List<CallbackTarget>>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (string item in CuConfig.SplitList(spec, ';'))
+            {
+                int sep = item.IndexOf('|');
+                string guid = sep < 0 ? "" : item.Substring(0, sep).Trim();
+                string type = sep < 0 ? "" : item.Substring(sep + 1).Trim();
+                if (guid.Length == 0 || type.Length == 0 || sep != item.LastIndexOf('|'))
+                {
+                    if (seen.Add(item)) WarnCallback(item, "expected pluginGuid|Namespace.Type");
+                    continue;
+                }
+                if (!seen.Add(guid + "|" + type)) continue;
+                if (!plugins.TryGetValue(guid, out var info) || info?.Instance == null)
+                {
+                    WarnCallback(item, "plugin not found");
+                    continue;
+                }
+                var assembly = info.Instance.GetType().Assembly;
+                if (assembly == typeof(Plugin).Assembly)
+                {
+                    WarnCallback(item, "CuProf callbacks are not profiled");
+                    continue;
+                }
+                var key = (assembly, type);
+                if (!targets.TryGetValue(key, out var group)) targets.Add(key, group = new List<CallbackTarget>());
+                group.Add(new CallbackTarget { Item = item, Guid = guid });
+            }
+            return targets.Count == 0 ? null : targets;
+        }
+
+        private static void WarnCallback(string item, string reason) =>
+            Plugin.Log.LogWarning($"ModCallbackTargets '{item}': {reason}.");
     }
 
     /// <summary>Counts and times log events per source. Log listeners (console!) can be a real FPS cost.</summary>

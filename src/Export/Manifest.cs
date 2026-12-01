@@ -98,6 +98,15 @@ namespace CuProf
             Kv(sb, "netRole", StrArray(NetView.RoleNames));
             Kv(sb, "netTransport", StrArray(NetView.TransportNames));
             Kv(sb, "sections", StrArray(Sections.SnapshotNames()));
+            if (CuConfig.DiagnosticsRequested)
+                Kv(sb, "frameDiagnostics", "{\"version\":1,\"tickFrequency\":" + System.Diagnostics.Stopwatch.Frequency +
+                    ",\"phaseNames\":" + StrArray(EngineStages.PhaseNames, preserveNull: true) +
+                    ",\"processId\":" + NativeId(WindowsTiming.ProcessId) +
+                    ",\"mainThreadId\":" + NativeId(WindowsTiming.MainThreadId) +
+                    ",\"frameBreakdown\":" + Bool(EngineStages.Breakdown != null) +
+                    ",\"mainThreadCpuTimes\":" + Bool(WindowsTiming.CpuEnabled) +
+                    ",\"etwSpikeMarkers\":" + Bool(WindowsTiming.EtwEnabled) +
+                    ",\"modCallbacks\":" + Bool(Sections.CallbackIds.Count != 0) + "}");
 
             var msg = new StringBuilder("{");
             bool first = true;
@@ -125,12 +134,15 @@ namespace CuProf
             return sb.ToString();
         }
 
+        private static string Bool(bool value) => value ? "true" : "false";
+        private static string NativeId(uint? id) => id?.ToString(CultureInfo.InvariantCulture) ?? "null";
+
         private static void Kv(StringBuilder sb, string k, string rawValue, bool last = false)
         {
             sb.Append("  \"").Append(k).Append("\": ").Append(rawValue).Append(last ? "\n" : ",\n");
         }
 
-        private static string StrArray(IEnumerable<string> items)
+        private static string StrArray(IEnumerable<string> items, bool preserveNull = false)
         {
             var sb = new StringBuilder("[");
             bool first = true;
@@ -138,7 +150,7 @@ namespace CuProf
             {
                 if (!first) sb.Append(", ");
                 first = false;
-                sb.Append(Json.Str(s));
+                sb.Append(preserveNull && s == null ? "null" : Json.Str(s));
             }
             return sb.Append(']').ToString();
         }

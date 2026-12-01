@@ -20,7 +20,7 @@ namespace CuProf
     {
         public const string Guid = "cuprof";
         public const string Name = "CuProf";
-        public const string Version = "0.2.0";
+        public const string Version = "0.3.0";
         public const string TogetherGuid = "CasualtiesMP";
 
         internal static ManualLogSource Log;
@@ -33,6 +33,7 @@ namespace CuProf
             Log = Logger;
             Sections.MainThreadId = Thread.CurrentThread.ManagedThreadId;
             CuConfig.Bind(Config);
+            WindowsTiming.Init(CuConfig.MainThreadCpuTimes.Value, CuConfig.EtwSpikeMarkers.Value);
 
             Harmony = new Harmony(Guid);
             TimingPatcher.Harmony = Harmony;
@@ -51,7 +52,8 @@ namespace CuProf
                     Log.LogMessage("Casualties Together not installed; network probe disabled.");
             });
             Step("ExtraTargets", () => ExtraTargets.Install(CuConfig.ExtraTargets.Value));
-            Step("EngineStages", () => EngineStages.Install(CuConfig.EngineStages.Value, CuConfig.EngineStagesDetail.Value, FrameRecorder.EndFrame));
+            Step("EngineStages", () => EngineStages.Install(CuConfig.EngineStages.Value, CuConfig.EngineStagesDetail.Value,
+                CuConfig.FrameBreakdown.Value, FrameRecorder.EndFrame));
             Step("Console", () => ConsoleCommands.Install(Harmony));
 
             Exporter.RoleProvider = () => !NetHook.Present || NetHook.View.Role == 0 ? "sp" : NetView.RoleNames[NetHook.View.Role];
@@ -74,7 +76,7 @@ namespace CuProf
             Probes.TogetherNet.TogetherProbe.Install(Harmony, version);
         }
 
-        private static void Step(string name, Action a)
+        internal static void Step(string name, Action a)
         {
             try { a(); }
             catch (Exception e) { Log.LogError($"{name} failed: {e}"); }
@@ -89,9 +91,10 @@ namespace CuProf
         private IEnumerator Start()
         {
             yield return null; // every plugin's Awake has run
+            Plugin.Step("ExtraTargets", ExtraTargets.InstallDeferred);
             if (CuConfig.ModProfiler.Value)
             {
-                try { ModProfiler.Install(CuConfig.ModProfilerPerType.Value); }
+                try { ModProfiler.Install(CuConfig.ModProfilerPerType.Value, CuConfig.ModCallbackTargets.Value); }
                 catch (Exception e) { Plugin.Log.LogError("ModProfiler failed: " + e); }
             }
             if (CuConfig.RenderCounters.Value) FrameRecorder.StartCounters();
@@ -147,6 +150,7 @@ namespace CuProf
         {
             Exporter.Shutdown();
             FrameRecorder.Shutdown();
+            WindowsTiming.Shutdown();
         }
     }
 }

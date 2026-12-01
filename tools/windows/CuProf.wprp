@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<WindowsPerformanceRecorder Version="1.0" Author="CuProf">
+  <Profiles>
+    <EventCollector Id="CuProfCollector" Name="CuProfCollector">
+      <BufferSize Value="64" />
+      <Buffers Value="4" />
+    </EventCollector>
+    <EventProvider Id="CuProfProvider" Name="4f7b93d2-5a6a-46e9-a3d9-b9e42117ed6a" Level="4">
+      <Keywords><Keyword Value="0x1" /></Keywords>
+    </EventProvider>
+    <Profile Id="CuProf.Verbose.File" Name="CuProf" Description="CuProf frame spike markers"
+             LoggingMode="File" DetailLevel="Verbose">
+      <Collectors>
+        <EventCollectorId Value="CuProfCollector">
+          <EventProviders><EventProviderId Value="CuProfProvider" /></EventProviders>
+        </EventCollectorId>
+      </Collectors>
+    </Profile>
+  </Profiles>
+</WindowsPerformanceRecorder>
